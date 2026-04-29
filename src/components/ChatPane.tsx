@@ -4,6 +4,7 @@ import type { Dict } from '../i18n/types';
 import { projectRawUrl } from '../providers/registry';
 import type { TodoItem } from '../runtime/todos';
 import type { ChatAttachment, ChatMessage, Conversation, ProjectFile } from '../types';
+import type { LiveActivity } from '../runtime/activity';
 import { AssistantMessage } from './AssistantMessage';
 import { ChatComposer, type ChatComposerHandle } from './ChatComposer';
 import { Icon } from './Icon';
@@ -46,6 +47,7 @@ interface Props {
   streaming: boolean;
   error: string | null;
   activeAgentLabel?: string | null;
+  liveActivity?: LiveActivity | null;
   projectId: string | null;
   projectFiles: ProjectFile[];
   // Names that exist in the project folder. Tool cards and chips use this
@@ -85,6 +87,7 @@ export function ChatPane({
   streaming,
   error,
   activeAgentLabel,
+  liveActivity,
   projectId,
   projectFiles,
   projectFileNames,
@@ -208,7 +211,16 @@ export function ChatPane({
         {streaming && activeAgentLabel ? (
           <div className="chat-active-run" aria-live="polite">
             <span className="dot" data-active="true" />
-            <span>{t('chat.activeAgent', { agent: activeAgentLabel })}</span>
+            <span className="chat-active-run-agent">{t('chat.activeAgent', { agent: activeAgentLabel })}</span>
+            {liveActivity ? (
+              <span className="chat-active-run-activity">
+                · {liveActivity.label}
+                {liveActivity.target ? <code>{liveActivity.target}</code> : null}
+                {liveActivity.isError ? <span className="chat-active-run-error">⚠</span> : null}
+              </span>
+            ) : (
+              <span className="chat-active-run-activity">· Running…</span>
+            )}
           </div>
         ) : null}
         <div className="chat-header-actions">

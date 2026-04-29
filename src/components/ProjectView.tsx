@@ -18,6 +18,8 @@ import {
 import { composeSystemPrompt } from '../prompts/system';
 import { navigate } from '../router';
 import { createClientId } from '../runtime/id';
+import { latestActivityFromEvents } from '../runtime/activity';
+import type { LiveActivity } from '../runtime/activity';
 import { agentDisplayName } from '../utils/agentLabels';
 import type { TodoItem } from '../runtime/todos';
 import {
@@ -104,6 +106,7 @@ export function ProjectView({
   const [streaming, setStreaming] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [activeRunAgentLabel, setActiveRunAgentLabel] = useState<string | null>(null);
+  const [liveActivity, setLiveActivity] = useState<LiveActivity | null>(null);
   const [artifact, setArtifact] = useState<Artifact | null>(null);
   const [filesRefresh, setFilesRefresh] = useState(0);
   const [projectFiles, setProjectFiles] = useState<ProjectFile[]>([]);
@@ -456,7 +459,11 @@ export function ProjectView({
       };
 
       const pushEvent = (ev: AgentEvent) => {
-        updateAssistant((prev) => ({ ...prev, events: [...(prev.events ?? []), ev] }));
+        updateAssistant((prev) => {
+          const nextEvents = [...(prev.events ?? []), ev];
+          setLiveActivity(latestActivityFromEvents(nextEvents));
+          return { ...prev, events: nextEvents };
+        });
         if (ev.kind === 'tool_use' && (ev.name === 'Write' || ev.name === 'Edit')) {
           const filePath = (ev.input as { file_path?: unknown } | null)?.file_path;
           if (typeof filePath === 'string' && filePath.length > 0) {
@@ -500,6 +507,7 @@ export function ProjectView({
       setActiveRunId(run.runId);
       setStreaming(run.status === 'running');
       setActiveRunAgentLabel(run.status === 'running' ? assistantName ?? run.agentId : null);
+      setLiveActivity(null);
       setError(null);
 
       const finalizeAssistant = (patch?: Partial<ChatMessage>) => {
@@ -526,6 +534,7 @@ export function ProjectView({
           setStreaming(false);
           setActiveRunId(null);
           setActiveRunAgentLabel(null);
+          setLiveActivity(null);
           abortRef.current = null;
           setArtifact((prev) => {
             if (!prev || !prev.html) return prev;
@@ -552,6 +561,7 @@ export function ProjectView({
           setStreaming(false);
           setActiveRunId(null);
           setActiveRunAgentLabel(null);
+          setLiveActivity(null);
           abortRef.current = null;
           void refreshProjectFiles();
         },
@@ -716,7 +726,11 @@ export function ProjectView({
       };
 
       const pushEvent = (ev: AgentEvent) => {
-        updateAssistant((prev) => ({ ...prev, events: [...(prev.events ?? []), ev] }));
+        updateAssistant((prev) => {
+          const nextEvents = [...(prev.events ?? []), ev];
+          setLiveActivity(latestActivityFromEvents(nextEvents));
+          return { ...prev, events: nextEvents };
+        });
         // Track Write tool invocations so we can auto-open the destination
         // file the moment the agent finishes writing it. The file-creating
         // tools we care about: Write (new file), Edit (existing file —
@@ -1059,6 +1073,7 @@ export function ProjectView({
           streaming={streaming}
           error={error}
           activeAgentLabel={activeRunAgentLabel}
+          liveActivity={liveActivity}
           projectId={project.id}
           projectFiles={projectFiles}
           projectFileNames={projectFileNames}

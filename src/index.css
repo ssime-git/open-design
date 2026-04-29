@@ -436,6 +436,25 @@ code {
   background: var(--accent);
   box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 12%, transparent);
 }
+.chat-active-run-agent {
+  font-weight: 500;
+}
+.chat-active-run-activity {
+  color: var(--text-secondary);
+  font-weight: 400;
+}
+.chat-active-run-activity code {
+  background: var(--surface-secondary);
+  padding: 0.1rem 0.35rem;
+  border-radius: 4px;
+  font-size: 0.85em;
+  margin-left: 0.25rem;
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+}
+.chat-active-run-error {
+  color: var(--danger, #e74c3c);
+  margin-left: 0.25rem;
+}
 .chat-header-actions { display: inline-flex; gap: 4px; align-items: center; }
 .chat-header-actions .icon-only {
   width: 28px; height: 28px;
