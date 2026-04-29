@@ -66,6 +66,7 @@ export async function streamViaDaemon({
 
   let acc = '';
   let stderrBuf = '';
+  let rawBuf = '';
   let exitCode: number | null = null;
 
   try {
@@ -100,6 +101,7 @@ export async function streamViaDaemon({
         if (parsed.event === 'stdout') {
           const chunk = String(parsed.data.chunk ?? '');
           acc += chunk;
+          rawBuf = `${rawBuf}${chunk}`.slice(-2000);
           handlers.onDelta(chunk);
           handlers.onAgentEvent({ kind: 'text', text: chunk });
           continue;
@@ -115,7 +117,11 @@ export async function streamViaDaemon({
           if (!translated) continue;
           if (translated.kind === 'text') {
             acc += translated.text;
+            rawBuf = `${rawBuf}${translated.text}`.slice(-2000);
             handlers.onDelta(translated.text);
+          }
+          if (translated.kind === 'raw') {
+            rawBuf = `${rawBuf}${translated.line}\n`.slice(-2000);
           }
           handlers.onAgentEvent(translated);
           continue;
@@ -143,8 +149,11 @@ export async function streamViaDaemon({
 
     if (exitCode !== null && exitCode !== 0) {
       const tail = stderrBuf.trim().slice(-400);
+      const fallbackTail = rawBuf.trim().slice(-400);
       handlers.onError(
-        new Error(`agent exited with code ${exitCode}${tail ? `\n${tail}` : ''}`),
+        new Error(
+          `agent exited with code ${exitCode}${tail ? `\n${tail}` : fallbackTail ? `\n${fallbackTail}` : ''}`,
+        ),
       );
       return;
     }

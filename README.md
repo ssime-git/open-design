@@ -275,6 +275,21 @@ The first load:
 
 Type a prompt, hit **Send**, watch the question form arrive, fill it, watch the todo card stream, watch the artifact render. Click **Save to disk** or download as a project ZIP.
 
+### Production launcher
+
+If you want one command to launch the full production stack without remembering
+the raw npm scripts:
+
+```bash
+make run
+make status
+make logs
+make stop
+```
+
+This wraps the existing production build plus daemon runtime and serves the app
+at `http://localhost:7456`.
+
 ### First-run state (`./.od/`)
 
 The daemon owns one hidden folder at the repo root. Everything in it is gitignored and machine-local — never commit it.

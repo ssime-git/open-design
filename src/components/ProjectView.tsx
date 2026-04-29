@@ -12,6 +12,7 @@ import {
 } from '../providers/registry';
 import { composeSystemPrompt } from '../prompts/system';
 import { navigate } from '../router';
+import { createClientId } from '../runtime/id';
 import { agentDisplayName } from '../utils/agentLabels';
 import type { TodoItem } from '../runtime/todos';
 import {
@@ -343,7 +344,7 @@ export function ProjectView({
       setError(null);
       const startedAt = Date.now();
       const userMsg: ChatMessage = {
-        id: crypto.randomUUID(),
+        id: createClientId('msg'),
         role: 'user',
         content: prompt,
         attachments: attachments.length > 0 ? attachments : undefined,
@@ -358,7 +359,7 @@ export function ProjectView({
         config.mode === 'daemon'
           ? assistantAgentDisplayName(config.agentId, selectedAgent?.name)
           : 'Anthropic API';
-      const assistantId = crypto.randomUUID();
+      const assistantId = createClientId('msg');
       const assistantMsg: ChatMessage = {
         id: assistantId,
         role: 'assistant',
