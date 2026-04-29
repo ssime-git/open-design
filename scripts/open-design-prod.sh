@@ -6,6 +6,8 @@ STATE_DIR="$ROOT_DIR/.od"
 PID_FILE="$STATE_DIR/open-design.pid"
 LOG_FILE="$STATE_DIR/open-design.log"
 COREPACK_HOME="$STATE_DIR/corepack"
+APP_HOST="127.0.0.1"
+APP_PORT="7456"
 APP_URL="http://localhost:7456"
 
 mkdir -p "$STATE_DIR"
@@ -24,19 +26,67 @@ read_pid() {
   printf '%s\n' "$pid"
 }
 
-is_running() {
+pid_alive() {
+  if [ -z "${1:-}" ]; then
+    return 1
+  fi
+
+  kill -0 "$1" 2>/dev/null
+}
+
+listener_pid() {
+  if ! command -v ss >/dev/null 2>&1; then
+    return 1
+  fi
+
+  ss -ltnp "( sport = :$APP_PORT )" 2>/dev/null \
+    | sed -n 's/.*pid=\([0-9][0-9]*\).*/\1/p' \
+    | head -n 1
+}
+
+discover_pid() {
   pid=$(read_pid 2>/dev/null || true)
+  if [ -n "${pid:-}" ] && pid_alive "$pid"; then
+    printf '%s\n' "$pid"
+    return 0
+  fi
+
+  listener=$(listener_pid 2>/dev/null || true)
+  if [ -z "${listener:-}" ]; then
+    return 1
+  fi
+
+  printf '%s\n' "$listener"
+}
+
+adopt_running_process() {
+  pid=$(discover_pid 2>/dev/null || true)
+  if [ -n "${pid:-}" ]; then
+    printf '%s\n' "$pid" >"$PID_FILE"
+    return 0
+  fi
+  return 1
+}
+
+is_running() {
+  pid=$(discover_pid 2>/dev/null || true)
   if [ -z "${pid:-}" ]; then
     return 1
   fi
 
-  kill -0 "$pid" 2>/dev/null
+  pid_alive "$pid"
 }
 
 cleanup_stale_pid() {
-  if [ -f "$PID_FILE" ] && ! is_running; then
+  if [ -f "$PID_FILE" ]; then
+    pid=$(read_pid 2>/dev/null || true)
+    if [ -n "${pid:-}" ] && pid_alive "$pid"; then
+      return 0
+    fi
     rm -f "$PID_FILE"
   fi
+
+  adopt_running_process || true
 }
 
 is_healthy() {
@@ -45,6 +95,37 @@ is_healthy() {
   fi
 
   curl -fsS "$APP_URL/api/health" >/dev/null 2>&1
+}
+
+stop_pid() {
+  pid=$1
+  listener=$(listener_pid 2>/dev/null || true)
+
+  kill -TERM "$pid" 2>/dev/null || true
+  if [ -n "${listener:-}" ] && [ "$listener" != "$pid" ]; then
+    kill -TERM "$listener" 2>/dev/null || true
+  fi
+
+  i=0
+  while :; do
+    current_listener=$(listener_pid 2>/dev/null || true)
+    if ! pid_alive "$pid" && [ -z "${current_listener:-}" ]; then
+      break
+    fi
+
+    i=$((i + 1))
+    if [ "$i" -ge 10 ]; then
+      kill -KILL "$pid" 2>/dev/null || true
+      if [ -n "${listener:-}" ] && [ "$listener" != "$pid" ]; then
+        kill -KILL "$listener" 2>/dev/null || true
+      fi
+      if [ -n "${current_listener:-}" ] && [ "$current_listener" != "$pid" ]; then
+        kill -KILL "$current_listener" 2>/dev/null || true
+      fi
+      break
+    fi
+    sleep 1
+  done
 }
 
 ensure_dependencies() {
@@ -67,7 +148,7 @@ ensure_dependencies() {
 run_app() {
   cleanup_stale_pid
   if is_running; then
-    pid=$(read_pid)
+    pid=$(discover_pid)
     echo "open-design is already running (pid $pid)"
     echo "URL: $APP_URL"
     echo "Logs: $LOG_FILE"
@@ -127,7 +208,8 @@ run_app() {
     sleep 1
   done
 
-  pid=$(read_pid)
+  adopt_running_process || true
+  pid=$(discover_pid)
   echo "open-design started (pid $pid)"
   echo "URL: $APP_URL"
   echo "Logs: $LOG_FILE"
@@ -141,18 +223,8 @@ stop_app() {
     return 0
   fi
 
-  pid=$(read_pid)
-  kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
-
-  i=0
-  while kill -0 "$pid" 2>/dev/null; do
-    i=$((i + 1))
-    if [ "$i" -ge 10 ]; then
-      kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
-      break
-    fi
-    sleep 1
-  done
+  pid=$(discover_pid)
+  stop_pid "$pid"
 
   rm -f "$PID_FILE"
   echo "open-design stopped"
@@ -161,7 +233,7 @@ stop_app() {
 status_app() {
   cleanup_stale_pid
   if is_running; then
-    pid=$(read_pid)
+    pid=$(discover_pid)
     echo "running (pid $pid)"
     echo "URL: $APP_URL"
     echo "Logs: $LOG_FILE"

@@ -3,7 +3,12 @@ import { createHtmlArtifactManifest } from '../artifacts/manifest';
 import { createArtifactParser } from '../artifacts/parser';
 import { useT } from '../i18n';
 import { streamMessage } from '../providers/anthropic';
-import { streamViaDaemon } from '../providers/daemon';
+import {
+  lookupActiveRun,
+  startDaemonRun,
+  stopDaemonRun,
+  subscribeToDaemonRun,
+} from '../providers/daemon';
 import {
   fetchDesignSystem,
   fetchProjectFiles,
@@ -30,6 +35,7 @@ import {
 import type {
   AgentEvent,
   AgentInfo,
+  ActiveRunSummary,
   AppConfig,
   Artifact,
   ChatAttachment,
@@ -112,7 +118,9 @@ export function ProjectView({
   // include a nonce so re-clicking the same name after the user closed the
   // tab still focuses it.
   const [openRequest, setOpenRequest] = useState<{ name: string; nonce: number } | null>(null);
+  const [activeRunId, setActiveRunId] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const messagesRef = useRef<ChatMessage[]>([]);
   const skillCache = useRef<Map<string, string>>(new Map());
   const designCache = useRef<Map<string, string>>(new Map());
   const templateCache = useRef<Map<string, ProjectTemplate>>(new Map());
@@ -174,6 +182,17 @@ export function ProjectView({
     return () => {
       cancelled = true;
     };
+  }, [project.id, activeConversationId]);
+
+  useEffect(() => {
+    messagesRef.current = messages;
+  }, [messages]);
+
+  useEffect(() => {
+    setStreaming(false);
+    setActiveRunId(null);
+    abortRef.current?.abort();
+    abortRef.current = null;
   }, [project.id, activeConversationId]);
 
   // Hydrate the open-tabs state once per project. After this initial
@@ -338,6 +357,242 @@ export function ProjectView({
     [project.id, activeConversationId],
   );
 
+  const persistArtifact = useCallback(
+    async (art: Artifact) => {
+      const baseName = (art.identifier || art.title || 'artifact')
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 60) || 'artifact';
+      const existing = new Set(projectFiles.map((f) => f.name));
+      let fileName = `${baseName}.html`;
+      let n = 2;
+      while (existing.has(fileName) && savedArtifactRef.current !== fileName) {
+        fileName = `${baseName}-${n}.html`;
+        n += 1;
+      }
+      if (savedArtifactRef.current === fileName) return;
+      savedArtifactRef.current = fileName;
+      const manifest = createHtmlArtifactManifest({
+        entry: fileName,
+        title: art.title || art.identifier || fileName,
+        sourceSkillId: project.skillId ?? undefined,
+        designSystemId: project.designSystemId,
+        metadata: {
+          identifier: art.identifier,
+          inferred: false,
+        },
+      });
+      const file = await writeProjectTextFile(project.id, fileName, art.html, {
+        artifactManifest: manifest,
+      });
+      if (file) {
+        setFilesRefresh((n) => n + 1);
+        requestOpenFile(file.name);
+      }
+    },
+    [project.id, projectFiles, requestOpenFile],
+  );
+
+  const subscribeToProjectRun = useCallback(
+    async (
+      run: ActiveRunSummary,
+      options?: {
+        controller?: AbortController;
+        beforeFileNames?: Set<string>;
+        resetAssistant?: boolean;
+      },
+    ) => {
+      if (!activeConversationId || !run.assistantMessageId) return;
+
+      const assistantId = run.assistantMessageId;
+      const beforeFileNames = options?.beforeFileNames ?? new Set<string>();
+      const controller = options?.controller ?? new AbortController();
+      const existing = messagesRef.current.find((m) => m.id === assistantId);
+      const assistantName = assistantAgentDisplayName(
+        run.agentId,
+        agentsById.get(run.agentId)?.name,
+      );
+
+      if (!existing) {
+        const seeded: ChatMessage = {
+          id: assistantId,
+          role: 'assistant',
+          content: '',
+          agentId: run.agentId,
+          agentName: assistantName,
+          events: [],
+          startedAt: run.startedAt,
+        };
+        setMessages((curr) => [...curr, seeded]);
+        persistMessage(seeded);
+      } else if (options?.resetAssistant) {
+        setMessages((curr) =>
+          curr.map((m) =>
+            m.id === assistantId
+              ? {
+                  ...m,
+                  content: '',
+                  events: [],
+                  endedAt: undefined,
+                  startedAt: m.startedAt ?? run.startedAt,
+                  agentId: run.agentId,
+                  agentName: assistantName,
+                }
+              : m,
+          ),
+        );
+      }
+
+      let liveHtml = '';
+      const parser = createArtifactParser();
+
+      const updateAssistant = (updater: (prev: ChatMessage) => ChatMessage) => {
+        setMessages((curr) =>
+          curr.map((m) => (m.id === assistantId ? updater(m) : m)),
+        );
+      };
+
+      const pushEvent = (ev: AgentEvent) => {
+        updateAssistant((prev) => ({ ...prev, events: [...(prev.events ?? []), ev] }));
+        if (ev.kind === 'tool_use' && (ev.name === 'Write' || ev.name === 'Edit')) {
+          const filePath = (ev.input as { file_path?: unknown } | null)?.file_path;
+          if (typeof filePath === 'string' && filePath.length > 0) {
+            const base = filePath.split('/').pop() || filePath;
+            pendingWritesRef.current.set(ev.id, base);
+          }
+        }
+        if (ev.kind === 'tool_result') {
+          const base = pendingWritesRef.current.get(ev.toolUseId);
+          if (base) {
+            pendingWritesRef.current.delete(ev.toolUseId);
+            if (!ev.isError) {
+              void refreshProjectFiles().then(() => {
+                requestOpenFile(base);
+              });
+            }
+          }
+        }
+      };
+
+      const appendContent = (delta: string) => {
+        updateAssistant((prev) => ({ ...prev, content: prev.content + delta }));
+        for (const ev of parser.feed(delta)) {
+          if (ev.type === 'artifact:start') {
+            liveHtml = '';
+            setArtifact({ identifier: ev.identifier, title: ev.title, html: '' });
+          } else if (ev.type === 'artifact:chunk') {
+            liveHtml += ev.delta;
+            setArtifact((prev) =>
+              prev
+                ? { ...prev, html: liveHtml }
+                : { identifier: ev.identifier, title: '', html: liveHtml },
+            );
+          } else if (ev.type === 'artifact:end') {
+            setArtifact((prev) => (prev ? { ...prev, html: ev.fullContent } : null));
+          }
+        }
+      };
+
+      abortRef.current = controller;
+      setActiveRunId(run.runId);
+      setStreaming(run.status === 'running');
+      setError(null);
+
+      const finalizeAssistant = (patch?: Partial<ChatMessage>) => {
+        setMessages((curr) => {
+          const next = curr.map((m) =>
+            m.id === assistantId ? { ...m, ...patch } : m,
+          );
+          const finalized = next.find((m) => m.id === assistantId);
+          if (finalized) persistMessage(finalized);
+          return next;
+        });
+      };
+
+      await subscribeToDaemonRun(run.runId, controller.signal, {
+        onDelta: appendContent,
+        onAgentEvent: pushEvent,
+        onDone: () => {
+          for (const ev of parser.flush()) {
+            if (ev.type === 'artifact:end') {
+              setArtifact((prev) => (prev ? { ...prev, html: ev.fullContent } : null));
+            }
+          }
+          finalizeAssistant({ endedAt: run.endedAt ?? Date.now() });
+          setStreaming(false);
+          setActiveRunId(null);
+          abortRef.current = null;
+          setArtifact((prev) => {
+            if (!prev || !prev.html) return prev;
+            void persistArtifact(prev);
+            return prev;
+          });
+          void refreshProjectFiles().then((nextFiles) => {
+            const produced = nextFiles.filter((f) => !beforeFileNames.has(f.name));
+            if (produced.length === 0) return;
+            setMessages((curr) => {
+              const updated = curr.map((m) =>
+                m.id === assistantId ? { ...m, producedFiles: produced } : m,
+              );
+              const finalized = updated.find((m) => m.id === assistantId);
+              if (finalized) persistMessage(finalized);
+              return updated;
+            });
+          });
+          onProjectsRefresh();
+        },
+        onError: (err: Error) => {
+          setError(err.message);
+          finalizeAssistant({ endedAt: Date.now() });
+          setStreaming(false);
+          setActiveRunId(null);
+          abortRef.current = null;
+          void refreshProjectFiles();
+        },
+      });
+    },
+    [
+      activeConversationId,
+      agentsById,
+      onProjectsRefresh,
+      persistArtifact,
+      persistMessage,
+      refreshProjectFiles,
+      requestOpenFile,
+    ],
+  );
+
+  useEffect(() => {
+    if (!daemonLive || config.mode !== 'daemon' || !activeConversationId) return;
+    if (streaming || activeRunId) return;
+
+    let cancelled = false;
+    (async () => {
+      const run = await lookupActiveRun(project.id, activeConversationId);
+      if (cancelled || !run || !run.assistantMessageId) return;
+      const existing = messagesRef.current.find((m) => m.id === run.assistantMessageId);
+      if (existing?.endedAt && run.status !== 'running') return;
+      void subscribeToProjectRun(run, {
+        beforeFileNames: new Set(projectFiles.map((f) => f.name)),
+        resetAssistant: true,
+      });
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    activeConversationId,
+    activeRunId,
+    config.mode,
+    daemonLive,
+    project.id,
+    projectFiles,
+    streaming,
+    subscribeToProjectRun,
+  ]);
+
   const handleSend = useCallback(
     async (prompt: string, attachments: ChatAttachment[]) => {
       if (!activeConversationId) return;
@@ -395,6 +650,54 @@ export function ProjectView({
       // agent finishes and surface anything new (e.g. a generated .pptx)
       // as download chips on the assistant message.
       const beforeFileNames = new Set(projectFiles.map((f) => f.name));
+
+      if (config.mode === 'daemon') {
+        if (!config.agentId) {
+          setError('Pick a local agent first (top bar).');
+          setStreaming(false);
+          setMessages((curr) => {
+            const next = curr.map((m) =>
+              m.id === assistantId ? { ...m, endedAt: Date.now() } : m,
+            );
+            const finalized = next.find((m) => m.id === assistantId);
+            if (finalized) persistMessage(finalized);
+            return next;
+          });
+          return;
+        }
+
+        persistMessage(assistantMsg);
+        const controller = new AbortController();
+        const systemPrompt = await composedSystemPrompt();
+        const choice = config.agentModels?.[config.agentId];
+        const run = await startDaemonRun({
+          agentId: config.agentId,
+          history: nextHistory,
+          systemPrompt,
+          signal: controller.signal,
+          projectId: project.id,
+          attachments: attachments.map((a) => a.path),
+          model: choice?.model ?? null,
+          reasoning: choice?.reasoning ?? null,
+          conversationId: activeConversationId,
+          assistantMessageId: assistantId,
+        });
+        if (!run) {
+          setError('failed to start run');
+          setStreaming(false);
+          setMessages((curr) => {
+            const next = curr.map((m) =>
+              m.id === assistantId ? { ...m, endedAt: Date.now() } : m,
+            );
+            const finalized = next.find((m) => m.id === assistantId);
+            if (finalized) persistMessage(finalized);
+            return next;
+          });
+          return;
+        }
+        void subscribeToProjectRun(run, { controller, beforeFileNames });
+        return;
+      }
 
       const parser = createArtifactParser();
       let liveHtml = '';
@@ -510,34 +813,15 @@ export function ProjectView({
         },
       };
 
-      if (config.mode === 'daemon') {
-        if (!config.agentId) {
-          handlers.onError(new Error('Pick a local agent first (top bar).'));
-          return;
-        }
-        const choice = config.agentModels?.[config.agentId];
-        void streamViaDaemon({
-          agentId: config.agentId,
-          history: nextHistory,
-          systemPrompt,
-          signal: controller.signal,
-          handlers,
-          projectId: project.id,
-          attachments: attachments.map((a) => a.path),
-          model: choice?.model ?? null,
-          reasoning: choice?.reasoning ?? null,
-        });
-      } else {
-        pushEvent({ kind: 'status', label: 'requesting', detail: config.model });
-        void streamMessage(config, systemPrompt, nextHistory, controller.signal, {
-          onDelta: (delta) => {
-            handlers.onDelta(delta);
-            handlers.onAgentEvent({ kind: 'text', text: delta });
-          },
-          onDone: handlers.onDone,
-          onError: handlers.onError,
-        });
-      }
+      pushEvent({ kind: 'status', label: 'requesting', detail: config.model });
+      void streamMessage(config, systemPrompt, nextHistory, controller.signal, {
+        onDelta: (delta) => {
+          handlers.onDelta(delta);
+          handlers.onAgentEvent({ kind: 'text', text: delta });
+        },
+        onDone: handlers.onDone,
+        onError: handlers.onError,
+      });
     },
     [
       activeConversationId,
@@ -552,49 +836,6 @@ export function ProjectView({
       persistMessage,
       onProjectsRefresh,
     ],
-  );
-
-  const persistArtifact = useCallback(
-    async (art: Artifact) => {
-      const baseName = (art.identifier || art.title || 'artifact')
-        .toLowerCase()
-        .replace(/[^a-z0-9_-]+/g, '-')
-        .replace(/^-+|-+$/g, '')
-        .slice(0, 60) || 'artifact';
-      // Pick a name that doesn't collide with an existing project file.
-      // The first run uses `<base>.html`; subsequent runs append `-2`, `-3`…
-      // so prior artifacts aren't silently overwritten.
-      const existing = new Set(projectFiles.map((f) => f.name));
-      let fileName = `${baseName}.html`;
-      let n = 2;
-      while (existing.has(fileName) && savedArtifactRef.current !== fileName) {
-        fileName = `${baseName}-${n}.html`;
-        n += 1;
-      }
-      if (savedArtifactRef.current === fileName) return;
-      savedArtifactRef.current = fileName;
-      const manifest = createHtmlArtifactManifest({
-        entry: fileName,
-        title: art.title || art.identifier || fileName,
-        sourceSkillId: project.skillId ?? undefined,
-        designSystemId: project.designSystemId,
-        metadata: {
-          identifier: art.identifier,
-          inferred: false,
-        },
-      });
-      const file = await writeProjectTextFile(project.id, fileName, art.html, {
-        artifactManifest: manifest,
-      });
-      if (file) {
-        setFilesRefresh((n) => n + 1);
-        // Auto-open the freshly-persisted artifact as a tab so the user
-        // sees it without an extra click. The Write-tool path already does
-        // this for tool-emitted files; this handles the artifact-tag path.
-        requestOpenFile(file.name);
-      }
-    },
-    [project.id, projectFiles, requestOpenFile],
   );
 
   const handleContinueRemainingTasks = useCallback(
@@ -640,9 +881,13 @@ export function ProjectView({
   );
 
   const handleStop = useCallback(() => {
+    if (activeRunId) {
+      void stopDaemonRun(activeRunId);
+    }
     abortRef.current?.abort();
     abortRef.current = null;
     setStreaming(false);
+    setActiveRunId(null);
     setMessages((curr) => {
       const next = curr.map((m) =>
         m.role === 'assistant' && m.endedAt === undefined
@@ -658,7 +903,7 @@ export function ProjectView({
       if (finalized) persistMessage(finalized);
       return next;
     });
-  }, [persistMessage]);
+  }, [activeRunId, persistMessage]);
 
   const handleNewConversation = useCallback(async () => {
     const fresh = await createConversation(project.id);

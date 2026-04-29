@@ -255,3 +255,17 @@ export interface OpenTabsState {
   tabs: string[];
   active: string | null;
 }
+
+export type RunStatus = 'running' | 'completed' | 'failed' | 'aborted';
+
+export interface ActiveRunSummary {
+  runId: string;
+  projectId: string | null;
+  conversationId: string;
+  assistantMessageId: string;
+  agentId: string;
+  status: RunStatus;
+  startedAt: number;
+  endedAt: number | null;
+  error?: string;
+}

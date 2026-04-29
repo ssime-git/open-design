@@ -9,7 +9,7 @@
  *   - 'stderr'  : incidental stderr. Shown only when the process exits
  *                 non-zero (tail appended to the error message).
  */
-import type { AgentEvent, ChatMessage } from '../types';
+import type { ActiveRunSummary, AgentEvent, ChatMessage } from '../types';
 import type { StreamHandlers } from './anthropic';
 
 export interface DaemonStreamHandlers extends StreamHandlers {
@@ -35,45 +35,90 @@ export interface DaemonStreamOptions {
   // options and falls back to the CLI default when missing.
   model?: string | null;
   reasoning?: string | null;
+  conversationId?: string | null;
+  assistantMessageId?: string | null;
 }
 
-export async function streamViaDaemon({
+function buildTranscript(history: ChatMessage[]): string {
+  return history
+    .map((m) => `## ${m.role}\n${m.content.trim()}`)
+    .join('\n\n');
+}
+
+export async function startDaemonRun({
   agentId,
   history,
   systemPrompt,
-  signal,
-  handlers,
   projectId,
   attachments,
   model,
   reasoning,
-}: DaemonStreamOptions): Promise<void> {
-  // Local CLIs are single-turn print-mode programs, so we collapse the whole
-  // chat into one string. If this becomes too noisy for long histories, the
-  // fix is to only include the final user turn.
-  const transcript = history
-    .map((m) => `## ${m.role}\n${m.content.trim()}`)
-    .join('\n\n');
-  const body = JSON.stringify({
-    agentId,
-    systemPrompt,
-    message: transcript,
-    projectId: projectId ?? null,
-    attachments: attachments ?? [],
-    model: model ?? null,
-    reasoning: reasoning ?? null,
+  conversationId,
+  assistantMessageId,
+  signal,
+}: Omit<DaemonStreamOptions, 'handlers'>): Promise<ActiveRunSummary | null> {
+  const transcript = buildTranscript(history);
+  const resp = await fetch('/api/runs', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      agentId,
+      systemPrompt,
+      message: transcript,
+      projectId: projectId ?? null,
+      conversationId: conversationId ?? null,
+      assistantMessageId: assistantMessageId ?? null,
+      attachments: attachments ?? [],
+      model: model ?? null,
+      reasoning: reasoning ?? null,
+    }),
+    signal,
   });
+  if (!resp.ok) return null;
+  const json = (await resp.json()) as { run?: ActiveRunSummary | null };
+  return json.run ?? null;
+}
 
+export async function lookupActiveRun(
+  projectId: string,
+  conversationId: string,
+): Promise<ActiveRunSummary | null> {
+  try {
+    const resp = await fetch(
+      `/api/projects/${encodeURIComponent(projectId)}/conversations/${encodeURIComponent(conversationId)}/active-run`,
+    );
+    if (!resp.ok) return null;
+    const json = (await resp.json()) as { run?: ActiveRunSummary | null };
+    return json.run ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export async function stopDaemonRun(runId: string): Promise<boolean> {
+  try {
+    const resp = await fetch(`/api/runs/${encodeURIComponent(runId)}/stop`, {
+      method: 'POST',
+    });
+    return resp.ok;
+  } catch {
+    return false;
+  }
+}
+
+export async function subscribeToDaemonRun(
+  runId: string,
+  signal: AbortSignal,
+  handlers: DaemonStreamHandlers,
+): Promise<void> {
   let acc = '';
   let stderrBuf = '';
   let rawBuf = '';
   let exitCode: number | null = null;
+  let aborted = false;
 
   try {
-    const resp = await fetch('/api/chat', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body,
+    const resp = await fetch(`/api/runs/${encodeURIComponent(runId)}/events`, {
       signal,
     });
 
@@ -143,11 +188,12 @@ export async function streamViaDaemon({
 
         if (parsed.event === 'end') {
           exitCode = typeof parsed.data.code === 'number' ? parsed.data.code : null;
+          aborted = parsed.data.aborted === true;
         }
       }
     }
 
-    if (exitCode !== null && exitCode !== 0) {
+    if (!aborted && exitCode !== null && exitCode !== 0) {
       const tail = stderrBuf.trim().slice(-400);
       const fallbackTail = rawBuf.trim().slice(-400);
       handlers.onError(
@@ -162,6 +208,38 @@ export async function streamViaDaemon({
     if ((err as Error).name === 'AbortError') return;
     handlers.onError(err instanceof Error ? err : new Error(String(err)));
   }
+}
+
+export async function streamViaDaemon({
+  agentId,
+  history,
+  systemPrompt,
+  signal,
+  handlers,
+  projectId,
+  attachments,
+  model,
+  reasoning,
+  conversationId,
+  assistantMessageId,
+}: DaemonStreamOptions): Promise<void> {
+  const run = await startDaemonRun({
+    agentId,
+    history,
+    systemPrompt,
+    signal,
+    projectId,
+    attachments,
+    model,
+    reasoning,
+    conversationId,
+    assistantMessageId,
+  });
+  if (!run) {
+    handlers.onError(new Error('failed to start run'));
+    return;
+  }
+  await subscribeToDaemonRun(run.runId, signal, handlers);
 }
 
 interface ParsedFrame {

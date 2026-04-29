@@ -24,6 +24,7 @@ import { renderDesignSystemShowcase } from './design-system-showcase.js';
 import { importClaudeDesignZip } from './claude-design-import.js';
 import { buildDocumentPreview } from './document-preview.js';
 import { lintArtifact, renderFindingsForAgent } from './lint-artifact.js';
+import { createRunRegistry } from './run-registry.js';
 import {
   deleteProjectFile,
   ensureProject,
@@ -181,11 +182,375 @@ export async function startServer({ port = 7456, returnServer = false } = {}) {
   const app = express();
   app.use(express.json({ limit: '4mb' }));
   const db = openDatabase(PROJECT_ROOT, { dataDir: RUNTIME_DATA_DIR });
+  const runRegistry = createRunRegistry();
 
   // Warm agent-capability probes (e.g. whether the installed Claude Code
   // build advertises --include-partial-messages) so the first /api/chat
   // hits a populated cache even if /api/agents hasn't been called yet.
   void detectAgents().catch(() => {});
+
+  function initSse(res) {
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+  }
+
+  function sendSse(res, event, data) {
+    res.write(`event: ${event}\n`);
+    res.write(`data: ${JSON.stringify(data)}\n\n`);
+  }
+
+  function finishRun(runId, patch) {
+    return runRegistry.finish(runId, patch);
+  }
+
+  async function prepareRunRequest(body) {
+    const {
+      agentId,
+      message,
+      systemPrompt,
+      imagePaths = [],
+      projectId,
+      attachments = [],
+      model,
+      reasoning,
+      conversationId = null,
+      assistantMessageId = null,
+    } = body || {};
+    const def = getAgentDef(agentId);
+    if (!def) return { status: 400, error: `unknown agent: ${agentId}` };
+    if (!def.bin) return { status: 400, error: 'agent has no binary' };
+    if (typeof message !== 'string' || !message.trim()) {
+      return { status: 400, error: 'message required' };
+    }
+
+    let cwd = null;
+    let existingProjectFiles = [];
+    if (typeof projectId === 'string' && projectId) {
+      try {
+        cwd = await ensureProject(PROJECTS_DIR, projectId);
+        existingProjectFiles = await listFiles(PROJECTS_DIR, projectId);
+      } catch {
+        cwd = null;
+      }
+    }
+
+    const safeImages = imagePaths.filter((p) => {
+      const resolved = path.resolve(p);
+      return resolved.startsWith(UPLOAD_DIR + path.sep) && fs.existsSync(resolved);
+    });
+
+    const safeAttachments = cwd
+      ? (Array.isArray(attachments) ? attachments : [])
+          .filter((p) => typeof p === 'string' && p.length > 0)
+          .filter((p) => {
+            try {
+              const abs = path.resolve(cwd, p);
+              return (
+                (abs === cwd || abs.startsWith(cwd + path.sep)) &&
+                fs.existsSync(abs)
+              );
+            } catch {
+              return false;
+            }
+          })
+      : [];
+
+    const filesListBlock = existingProjectFiles.length
+      ? `\nFiles already in this folder (do NOT overwrite unless the user asks; pick a fresh, descriptive name for new artifacts):\n${existingProjectFiles
+          .map((f) => `- ${f.name}`)
+          .join('\n')}`
+      : '\nThis folder is empty. Choose a clear, descriptive filename for whatever you create.';
+    const cwdHint = cwd
+      ? `\n\nYour working directory: ${cwd}\nWrite project files relative to it (e.g. \`index.html\`, \`assets/x.png\`). The user can browse those files in real time.${filesListBlock}`
+      : '';
+    const attachmentHint = safeAttachments.length
+      ? `\n\nAttached project files: ${safeAttachments.map((p) => `\`${p}\``).join(', ')}`
+      : '';
+    const composed = [
+      systemPrompt && systemPrompt.trim()
+        ? `# Instructions (read first)\n\n${systemPrompt.trim()}${cwdHint}\n\n---\n`
+        : cwdHint
+          ? `# Instructions${cwdHint}\n\n---\n`
+          : '',
+      `# User request\n\n${message}${attachmentHint}`,
+      safeImages.length ? `\n\n${safeImages.map((p) => `@${p}`).join(' ')}` : '',
+    ].join('');
+
+    const extraAllowedDirs = [SKILLS_DIR, DESIGN_SYSTEMS_DIR].filter((d) =>
+      fs.existsSync(d),
+    );
+    const safeModel =
+      typeof model === 'string'
+        ? isKnownModel(def, model)
+          ? model
+          : sanitizeCustomModel(model)
+        : null;
+    const safeReasoning =
+      typeof reasoning === 'string' && Array.isArray(def.reasoningOptions)
+        ? def.reasoningOptions.find((r) => r.id === reasoning)?.id ?? null
+        : null;
+    const agentOptions = { model: safeModel, reasoning: safeReasoning };
+
+    const resolvedBin = resolveAgentBin(agentId);
+    const isWinShell =
+      process.platform === 'win32' && resolvedBin && CMD_BAT_RE.test(resolvedBin);
+    const promptLimit = isWinShell ? 6500 : 30000;
+    const needsFilePrompt =
+      !def.promptViaStdin &&
+      process.platform === 'win32' &&
+      composed.length > promptLimit &&
+      cwd;
+    if (process.platform === 'win32') {
+      console.log(
+        `[od] prompt-delivery: agent=${agentId} promptLen=${composed.length} ` +
+          `shell=${isWinShell} limit=${promptLimit} file=${!!needsFilePrompt} ` +
+          `bin=${resolvedBin ? path.basename(resolvedBin) : 'null'}`,
+      );
+    }
+
+    let effectivePrompt = composed;
+    let promptFilePath = null;
+    let promptFileCleaned = false;
+    const cleanPromptFile = () => {
+      if (promptFilePath && !promptFileCleaned) {
+        promptFileCleaned = true;
+        fs.unlink(promptFilePath, () => {});
+      }
+    };
+
+    if (needsFilePrompt) {
+      promptFilePath = path.join(cwd, PROMPT_TEMP_FILE());
+      try {
+        fs.writeFileSync(promptFilePath, composed, 'utf8');
+        effectivePrompt = promptFileBootstrap(promptFilePath);
+        console.log(`[od] wrote prompt to ${promptFilePath}`);
+      } catch (err) {
+        console.error(`[od] failed to write prompt file: ${err.message}`);
+        promptFilePath = null;
+      }
+    }
+
+    const args = def.buildArgs(
+      effectivePrompt,
+      safeImages,
+      extraAllowedDirs,
+      agentOptions,
+      { cwd },
+    );
+    const useShell =
+      process.platform === 'win32' && resolvedBin && CMD_BAT_RE.test(resolvedBin);
+
+    return {
+      def,
+      agentId,
+      message,
+      projectId: typeof projectId === 'string' && projectId ? projectId : null,
+      conversationId:
+        typeof conversationId === 'string' && conversationId ? conversationId : null,
+      assistantMessageId:
+        typeof assistantMessageId === 'string' && assistantMessageId
+          ? assistantMessageId
+          : null,
+      cwd,
+      safeModel,
+      safeReasoning,
+      composed,
+      args,
+      resolvedBin,
+      useShell,
+      cleanPromptFile,
+    };
+  }
+
+  function startPreparedRun(prepared) {
+    const runId = randomId();
+    runRegistry.create({
+      runId,
+      projectId: prepared.projectId,
+      conversationId: prepared.conversationId,
+      assistantMessageId: prepared.assistantMessageId,
+      agentId: prepared.agentId,
+    });
+
+    const failRun = (message) => {
+      runRegistry.pushEvent(runId, 'error', { message });
+      finishRun(runId, { status: 'failed', error: message });
+    };
+
+    if (!prepared.resolvedBin) {
+      prepared.cleanPromptFile();
+      failRun(
+        `Agent "${prepared.def.name}" (\`${prepared.def.bin}\`) is not installed or not on PATH. Install it and refresh the agent list (GET /api/agents) before retrying.`,
+      );
+      return runRegistry.getSummary(runId);
+    }
+
+    runRegistry.pushEvent(runId, 'start', {
+      agentId: prepared.agentId,
+      bin: prepared.resolvedBin,
+      streamFormat: prepared.def.streamFormat ?? 'plain',
+      projectId: prepared.projectId,
+      cwd: prepared.cwd,
+      model: prepared.safeModel,
+      reasoning: prepared.safeReasoning,
+    });
+
+    let child;
+    let acpSession = null;
+    let finalized = false;
+    const finalize = (patch, endPayload = null) => {
+      if (finalized) return;
+      finalized = true;
+      prepared.cleanPromptFile();
+      if (endPayload) {
+        runRegistry.pushEvent(runId, 'end', endPayload);
+      }
+      finishRun(runId, patch);
+    };
+
+    try {
+      const stdinMode =
+        prepared.def.promptViaStdin || prepared.def.streamFormat === 'acp-json-rpc'
+          ? 'pipe'
+          : 'ignore';
+      child = spawn(prepared.resolvedBin, prepared.args, {
+        env: { ...process.env },
+        stdio: [stdinMode, 'pipe', 'pipe'],
+        cwd: prepared.cwd || undefined,
+        shell: prepared.useShell,
+      });
+      if (prepared.def.promptViaStdin && child.stdin) {
+        child.stdin.on('error', (err) => {
+          if (err.code !== 'EPIPE') {
+            runRegistry.pushEvent(runId, 'error', {
+              message: `stdin: ${err.message}`,
+            });
+          }
+        });
+        child.stdin.end(prepared.composed, 'utf8');
+      }
+    } catch (err) {
+      prepared.cleanPromptFile();
+      failRun(`spawn failed: ${err.message}`);
+      return runRegistry.getSummary(runId);
+    }
+
+    runRegistry.attachStop(runId, () => {
+      if (child && !child.killed) child.kill('SIGTERM');
+    });
+
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+
+    if (prepared.def.streamFormat === 'claude-stream-json') {
+      const claude = createClaudeStreamHandler((ev) =>
+        runRegistry.pushEvent(runId, 'agent', ev),
+      );
+      child.stdout.on('data', (chunk) => claude.feed(chunk));
+      child.on('close', () => claude.flush());
+    } else if (prepared.def.streamFormat === 'copilot-stream-json') {
+      const copilot = createCopilotStreamHandler((ev) =>
+        runRegistry.pushEvent(runId, 'agent', ev),
+      );
+      child.stdout.on('data', (chunk) => copilot.feed(chunk));
+      child.on('close', () => copilot.flush());
+    } else if (prepared.def.streamFormat === 'acp-json-rpc') {
+      acpSession = attachAcpSession({
+        child,
+        prompt: prepared.composed,
+        cwd: prepared.cwd || PROJECT_ROOT,
+        model: prepared.safeModel,
+        send: (event, data) => runRegistry.pushEvent(runId, event, data),
+      });
+    } else if (prepared.def.streamFormat === 'json-event-stream') {
+      const handler = createJsonEventStreamHandler(
+        prepared.def.eventParser || prepared.def.id,
+        (ev) => runRegistry.pushEvent(runId, 'agent', ev),
+      );
+      child.stdout.on('data', (chunk) => handler.feed(chunk));
+      child.on('close', () => handler.flush());
+    } else {
+      child.stdout.on('data', (chunk) => runRegistry.pushEvent(runId, 'stdout', { chunk }));
+    }
+    child.stderr.on('data', (chunk) => runRegistry.pushEvent(runId, 'stderr', { chunk }));
+
+    child.on('error', (err) => {
+      runRegistry.pushEvent(runId, 'error', { message: err.message });
+      finalize({ status: 'failed', error: err.message });
+    });
+    child.on('close', (code, signal) => {
+      const run = runRegistry.get(runId);
+      const aborted = !!run?.abortRequested;
+      if (acpSession?.hasFatalError()) {
+        finalize({
+          status: aborted ? 'aborted' : 'failed',
+          error: aborted ? undefined : 'ACP session failed',
+        });
+        return;
+      }
+      finalize(
+        {
+          status: aborted ? 'aborted' : code === 0 ? 'completed' : 'failed',
+          error:
+            aborted || code === 0
+              ? undefined
+              : `agent exited with code ${code ?? 'unknown'}`,
+        },
+        { code: aborted ? 0 : code, signal, aborted },
+      );
+    });
+
+    return runRegistry.getSummary(runId);
+  }
+
+  function attachRunStream(req, res, runId, { stopOnDisconnect = false } = {}) {
+    const run = runRegistry.get(runId);
+    if (!run) {
+      res.status(404).json({ error: 'run not found' });
+      return;
+    }
+
+    initSse(res);
+    let subscription = null;
+    let closed = false;
+    let closeAfterSubscribe = false;
+
+    const close = () => {
+      if (closed) return;
+      closed = true;
+      if (subscription) subscription.close();
+      else closeAfterSubscribe = true;
+      if (stopOnDisconnect) {
+        runRegistry.stop(runId);
+      }
+      if (!res.writableEnded) res.end();
+    };
+
+    const listener = (event, data) => {
+      if (closed || res.writableEnded) return;
+      sendSse(res, event, data);
+      if (event === 'error' || event === 'end') {
+        close();
+      }
+    };
+
+    subscription = runRegistry.subscribe(runId, listener);
+    if (!subscription) {
+      if (!res.writableEnded) res.end();
+      return;
+    }
+    if (closeAfterSubscribe) {
+      subscription.close();
+      return;
+    }
+
+    req.on('close', () => {
+      if (!res.writableEnded) close();
+    });
+  }
 
   if (fs.existsSync(STATIC_DIR)) {
     app.use(express.static(STATIC_DIR));
@@ -866,318 +1231,42 @@ export async function startServer({ port = 7456, returnServer = false } = {}) {
   );
 
   app.post('/api/chat', async (req, res) => {
-    const {
-      agentId,
-      message,
-      systemPrompt,
-      imagePaths = [],
-      projectId,
-      attachments = [],
-      model,
-      reasoning,
-    } = req.body || {};
-    const def = getAgentDef(agentId);
-    if (!def) return res.status(400).json({ error: `unknown agent: ${agentId}` });
-    if (!def.bin) return res.status(400).json({ error: 'agent has no binary' });
-    if (typeof message !== 'string' || !message.trim()) {
-      return res.status(400).json({ error: 'message required' });
+    const prepared = await prepareRunRequest(req.body);
+    if (prepared.error) {
+      return res.status(prepared.status).json({ error: prepared.error });
     }
+    const run = startPreparedRun(prepared);
+    attachRunStream(req, res, run.runId, { stopOnDisconnect: true });
+  });
 
-    // Resolve the project working directory (creating the folder if it
-    // doesn't exist yet). Without one we don't pass cwd to spawn — the
-    // agent then runs in whatever inherited dir, which still lets API
-    // mode work but loses file-tool addressability.
-    let cwd = null;
-    let existingProjectFiles = [];
-    if (typeof projectId === 'string' && projectId) {
-      try {
-        cwd = await ensureProject(PROJECTS_DIR, projectId);
-        existingProjectFiles = await listFiles(PROJECTS_DIR, projectId);
-      } catch {
-        cwd = null;
-      }
+  app.post('/api/runs', async (req, res) => {
+    const prepared = await prepareRunRequest(req.body);
+    if (prepared.error) {
+      return res.status(prepared.status).json({ error: prepared.error });
     }
+    const run = startPreparedRun(prepared);
+    res.json({ run });
+  });
 
-    // Sanitise supplied image paths: must live under UPLOAD_DIR.
-    const safeImages = imagePaths.filter((p) => {
-      const resolved = path.resolve(p);
-      return resolved.startsWith(UPLOAD_DIR + path.sep) && fs.existsSync(resolved);
-    });
+  app.get('/api/runs/:runId/events', (req, res) => {
+    attachRunStream(req, res, req.params.runId);
+  });
 
-    // Project-scoped attachments: project-relative paths inside cwd. Each
-    // is run through the same path-traversal guard the file CRUD endpoints
-    // use, then existence-checked. Whatever survives shows up as an
-    // explicit list at the bottom of the user message so the agent knows
-    // to Read it.
-    const safeAttachments = cwd
-      ? (Array.isArray(attachments) ? attachments : [])
-        .filter((p) => typeof p === 'string' && p.length > 0)
-        .filter((p) => {
-          try {
-            const abs = path.resolve(cwd, p);
-            return (
-              (abs === cwd || abs.startsWith(cwd + path.sep)) &&
-              fs.existsSync(abs)
-            );
-          } catch {
-            return false;
-          }
-        })
-      : [];
-
-    // Local code agents don't accept a separate "system" channel the way the
-    // Messages API does — we fold the skill + design-system prompt into the
-    // user message. The <artifact> wrapping instruction comes from
-    // systemPrompt. We also stitch in the cwd hint so the agent knows
-    // where its file tools should write, and the attachment list so it
-    // doesn't have to guess what the user just dropped in.
-    // Also ship the current file listing so the agent can pick a unique
-    // filename instead of clobbering a previous artifact.
-    const filesListBlock = existingProjectFiles.length
-      ? `\nFiles already in this folder (do NOT overwrite unless the user asks; pick a fresh, descriptive name for new artifacts):\n${existingProjectFiles
-          .map((f) => `- ${f.name}`)
-          .join('\n')}`
-      : '\nThis folder is empty. Choose a clear, descriptive filename for whatever you create.';
-    const cwdHint = cwd
-      ? `\n\nYour working directory: ${cwd}\nWrite project files relative to it (e.g. \`index.html\`, \`assets/x.png\`). The user can browse those files in real time.${filesListBlock}`
-      : '';
-    const attachmentHint = safeAttachments.length
-      ? `\n\nAttached project files: ${safeAttachments.map((p) => `\`${p}\``).join(', ')}`
-      : '';
-    const composed = [
-      systemPrompt && systemPrompt.trim()
-        ? `# Instructions (read first)\n\n${systemPrompt.trim()}${cwdHint}\n\n---\n`
-        : cwdHint
-          ? `# Instructions${cwdHint}\n\n---\n`
-          : '',
-      `# User request\n\n${message}${attachmentHint}`,
-      safeImages.length ? `\n\n${safeImages.map((p) => `@${p}`).join(' ')}` : '',
-    ].join('');
-
-    // Skill seeds (`skills/<id>/assets/template.html`) and design-system
-    // specs (`design-systems/<id>/DESIGN.md`) live outside the project cwd.
-    // The composed system prompt asks the agent to Read them via absolute
-    // paths in the skill-root preamble — without an explicit allowlist,
-    // Claude Code blocks those reads (issue #6: "no permission to read
-    // skills template"). We surface both roots so any agent that honours
-    // `--add-dir` can resolve those side files.
-    const extraAllowedDirs = [SKILLS_DIR, DESIGN_SYSTEMS_DIR].filter(
-      (d) => fs.existsSync(d),
-    );
-    // Per-agent model + reasoning the user picked in the model menu.
-    // Trust the value when it matches the most recent /api/agents listing
-    // (live or fallback). Otherwise allow it through if it passes a
-    // permissive sanitizer — that's the path for user-typed custom model
-    // ids the CLI's listing didn't surface yet.
-    const safeModel =
-      typeof model === 'string'
-        ? isKnownModel(def, model)
-          ? model
-          : sanitizeCustomModel(model)
-        : null;
-    const safeReasoning =
-      typeof reasoning === 'string' && Array.isArray(def.reasoningOptions)
-        ? def.reasoningOptions.find((r) => r.id === reasoning)?.id ?? null
-        : null;
-    const agentOptions = { model: safeModel, reasoning: safeReasoning };
-
-    // Windows ENAMETOOLONG mitigation.  On Windows the OS caps the command
-    // line passed to child_process.spawn: ~8 191 chars when shell:true is
-    // needed (.cmd/.bat npm shims) and ~32 767 chars otherwise (CreateProcess).
-    // The composed prompt (system prompt + design system + skill body + user
-    // message) can exceed either limit.  Agents with `promptViaStdin` bypass
-    // this by piping through stdin.  For the remaining agents we write the
-    // prompt to a temp file in the project directory and pass a short
-    // bootstrap message that tells the agent to Read it before responding.
-    const resolvedBin = resolveAgentBin(agentId);
-    const isWinShell = process.platform === 'win32' && resolvedBin && CMD_BAT_RE.test(resolvedBin);
-    // Thresholds account for escaping overhead (~1.1-1.3x for cmd.exe shell)
-    // plus other args (~500 chars).  6500 chars for shell:true, 30000 for
-    // direct CreateProcess.
-    const promptLimit = isWinShell ? 6500 : 30000;
-    const needsFilePrompt =
-      !def.promptViaStdin &&
-      process.platform === 'win32' &&
-      composed.length > promptLimit &&
-      cwd;
-    if (process.platform === 'win32') {
-      console.log(
-        `[od] prompt-delivery: agent=${agentId} promptLen=${composed.length} ` +
-        `shell=${isWinShell} limit=${promptLimit} file=${!!needsFilePrompt} ` +
-        `bin=${resolvedBin ? path.basename(resolvedBin) : 'null'}`,
-      );
+  app.post('/api/runs/:runId/stop', (req, res) => {
+    const ok = runRegistry.stop(req.params.runId);
+    if (!ok) {
+      return res.status(404).json({ error: 'run not found' });
     }
-    let effectivePrompt = composed;
-    let promptFilePath = null;
-    let promptFileCleaned = false;
-    const cleanPromptFile = () => {
-      if (promptFilePath && !promptFileCleaned) {
-        promptFileCleaned = true;
-        fs.unlink(promptFilePath, () => {});
-      }
-    };
-    // ^^^ idempotency: promptFileCleaned is set synchronously BEFORE the
-    // async fs.unlink callback, so a second call never races past the guard.
-    if (needsFilePrompt) {
-      promptFilePath = path.join(cwd, PROMPT_TEMP_FILE);
-      try {
-        fs.writeFileSync(promptFilePath, composed, 'utf8');
-        effectivePrompt = promptFileBootstrap(promptFilePath);
-        console.log(`[od] wrote prompt to ${promptFilePath}`);
-      } catch (err) {
-        console.error(`[od] failed to write prompt file: ${err.message}`);
-        promptFilePath = null;
-      }
+    res.json({ ok: true });
+  });
+
+  app.get('/api/projects/:id/conversations/:cid/active-run', (req, res) => {
+    const conv = getConversation(db, req.params.cid);
+    if (!conv || conv.projectId !== req.params.id) {
+      return res.status(404).json({ error: 'conversation not found' });
     }
-
-    const args = def.buildArgs(effectivePrompt, safeImages, extraAllowedDirs, agentOptions, { cwd });
-
-    res.setHeader('Content-Type', 'text/event-stream');
-    res.setHeader('Cache-Control', 'no-cache, no-transform');
-    res.setHeader('Connection', 'keep-alive');
-    res.setHeader('X-Accel-Buffering', 'no');
-    res.flushHeaders?.();
-
-    const send = (event, data) => {
-      res.write(`event: ${event}\n`);
-      res.write(`data: ${JSON.stringify(data)}\n\n`);
-    };
-
-    // resolvedBin was already looked up above for the ENAMETOOLONG check.
-    // If detection can't find the binary, surface a friendly SSE error
-    // pointing at /api/agents instead of silently falling back to
-    // spawn(def.bin) — that fallback re-introduces the exact ENOENT symptom
-    // from issue #10 the rest of this block is meant to prevent.
-    if (!resolvedBin) {
-      cleanPromptFile();
-      send('error', {
-        message:
-          `Agent "${def.name}" (\`${def.bin}\`) is not installed or not on PATH. ` +
-          'Install it and refresh the agent list (GET /api/agents) before retrying.',
-      });
-      return res.end();
-    }
-    // npm shims on Windows are .cmd/.bat files; Node ≥21 refuses to spawn
-    // those without `shell: true` (CVE-2024-27980). When `shell: true` is set
-    // on Windows, Node escapes argv items for the cmd.exe shell — that
-    // escape is what currently keeps user-controlled prompt text in `args`
-    // (composed via `def.buildArgs(prompt, ...)` above) from being
-    // interpreted as shell metacharacters. Two caveats this leaves on the
-    // table for a future contributor to be aware of:
-    //   1. Defensibility relies on Node's escaper staying correct. The
-    //      stronger fix is to keep user text out of argv entirely by piping
-    //      the composed prompt through child stdin instead of passing it
-    //      as a `-p $prompt`-style flag. Do NOT add a new prompt-bearing
-    //      flag in `buildArgs` thinking shell:true makes it safe — route
-    //      it through stdin instead.
-    //   2. cmd.exe caps the full command line at ~8191 chars (well below
-    //      Node's direct-spawn argv cap), so long prompts can fail with an
-    //      ENAMETOOLONG-class error here. Same mitigation: stdin.
-    //
-    // We only flip shell:true for `.cmd`/`.bat` because those are the only
-    // PATHEXT entries that strictly require cmd.exe to launch. `.exe`/`.com`
-    // launch directly (no shell needed); `.ps1`/`.vbs` etc. would need a
-    // different host (powershell / wscript) — `shell: true` (which uses
-    // cmd.exe) wouldn't actually help those, so we don't pretend it would.
-    // In practice npm-installed CLIs ship as `.cmd` shims, which is the
-    // case this branch covers.
-    const useShell =
-      process.platform === 'win32' && CMD_BAT_RE.test(resolvedBin);
-
-    send('start', {
-      agentId,
-      bin: resolvedBin,
-      streamFormat: def.streamFormat ?? 'plain',
-      projectId: typeof projectId === 'string' ? projectId : null,
-      cwd,
-      model: safeModel,
-      reasoning: safeReasoning,
-    });
-
-    let child;
-    let acpSession = null;
-    try {
-      // When the agent definition sets `promptViaStdin`, pipe the composed
-      // prompt through stdin instead of embedding it in argv. Bypasses the
-      // OS command-line length limit (Windows CreateProcess caps at ~32 KB)
-      // which causes `spawn ENAMETOOLONG` for any non-trivial prompt.
-      const stdinMode = def.promptViaStdin || def.streamFormat === 'acp-json-rpc' ? 'pipe' : 'ignore';
-      child = spawn(resolvedBin, args, {
-        env: { ...process.env },
-        stdio: [stdinMode, 'pipe', 'pipe'],
-        cwd: cwd || undefined,
-        shell: useShell,
-      });
-      if (def.promptViaStdin && child.stdin) {
-        // EPIPE from a fast-exiting CLI (bad auth, missing model, exit on
-        // launch) would otherwise surface as an unhandled stream error and
-        // crash the daemon. Swallow it — the regular exit/close handlers
-        // below already route the underlying failure to SSE via stderr.
-        child.stdin.on('error', (err) => {
-          if (err.code !== 'EPIPE') {
-            send('error', { message: `stdin: ${err.message}` });
-          }
-        });
-        child.stdin.end(composed, 'utf8');
-      }
-    } catch (err) {
-      cleanPromptFile();
-      send('error', { message: `spawn failed: ${err.message}` });
-      return res.end();
-    }
-
-    child.stdout.setEncoding('utf8');
-    child.stderr.setEncoding('utf8');
-
-    // Structured streams (Claude Code) go through a line-delimited JSON
-    // parser that turns stream_event objects into UI-friendly events. For
-    // plain streams (most other CLIs) we forward raw chunks unchanged so
-    // the browser can append them to the assistant's text buffer.
-    if (def.streamFormat === 'claude-stream-json') {
-      const claude = createClaudeStreamHandler((ev) => send('agent', ev));
-      child.stdout.on('data', (chunk) => claude.feed(chunk));
-      child.on('close', () => claude.flush());
-    } else if (def.streamFormat === 'copilot-stream-json') {
-      const copilot = createCopilotStreamHandler((ev) => send('agent', ev));
-      child.stdout.on('data', (chunk) => copilot.feed(chunk));
-      child.on('close', () => copilot.flush());
-    } else if (def.streamFormat === 'acp-json-rpc') {
-      acpSession = attachAcpSession({
-        child,
-        prompt: composed,
-        cwd: cwd || PROJECT_ROOT,
-        model: safeModel,
-        send,
-      });
-    } else if (def.streamFormat === 'json-event-stream') {
-      const handler = createJsonEventStreamHandler(def.eventParser || def.id, (ev) =>
-        send('agent', ev),
-      );
-      child.stdout.on('data', (chunk) => handler.feed(chunk));
-      child.on('close', () => handler.flush());
-    } else {
-      child.stdout.on('data', (chunk) => send('stdout', { chunk }));
-    }
-    child.stderr.on('data', (chunk) => send('stderr', { chunk }));
-
-    const kill = () => {
-      if (child && !child.killed) child.kill('SIGTERM');
-    };
-    res.on('close', () => {
-      if (!res.writableEnded) kill();
-    });
-
-    child.on('error', (err) => {
-      send('error', { message: err.message });
-      res.end();
-    });
-    child.on('close', (code, signal) => {
-      if (acpSession?.hasFatalError()) {
-        return res.end();
-      }
-      cleanPromptFile();
-      send('end', { code, signal });
-      res.end();
+    res.json({
+      run: runRegistry.getSummaryByConversation(req.params.id, req.params.cid),
     });
   });
 

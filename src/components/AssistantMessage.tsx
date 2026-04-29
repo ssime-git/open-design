@@ -6,7 +6,11 @@ import { splitOnQuestionForms, type QuestionForm } from '../artifacts/question-f
 import { QuestionFormView, parseSubmittedAnswers } from './QuestionForm';
 import { Icon } from './Icon';
 import { useT } from '../i18n';
-import { unfinishedTodosFromEvents, type TodoItem } from '../runtime/todos';
+import {
+  isTodoWriteToolName,
+  unfinishedTodosFromEvents,
+  type TodoItem,
+} from '../runtime/todos';
 import type { Dict } from '../i18n/types';
 import { agentDisplayName } from '../utils/agentLabels';
 import type { AgentEvent, ChatMessage, ProjectFile } from '../types';
@@ -579,7 +583,7 @@ function toolFamily(name: string): string {
   if (name === 'Glob' || name === 'list_files') return 'glob';
   if (name === 'Grep') return 'grep';
   if (name === 'Bash') return 'bash';
-  if (name === 'TodoWrite') return 'todo';
+  if (isTodoWriteToolName(name)) return 'todo';
   if (name === 'WebFetch' || name === 'web_fetch') return 'fetch';
   if (name === 'WebSearch' || name === 'web_search') return 'search';
   return name.toLowerCase();
