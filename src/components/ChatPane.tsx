@@ -45,6 +45,7 @@ interface Props {
   messages: ChatMessage[];
   streaming: boolean;
   error: string | null;
+  activeAgentLabel?: string | null;
   projectId: string | null;
   projectFiles: ProjectFile[];
   // Names that exist in the project folder. Tool cards and chips use this
@@ -83,6 +84,7 @@ export function ChatPane({
   messages,
   streaming,
   error,
+  activeAgentLabel,
   projectId,
   projectFiles,
   projectFileNames,
@@ -203,6 +205,12 @@ export function ChatPane({
             {t('chat.tabComments')}
           </button>
         </div>
+        {streaming && activeAgentLabel ? (
+          <div className="chat-active-run" aria-live="polite">
+            <span className="dot" data-active="true" />
+            <span>{t('chat.activeAgent', { agent: activeAgentLabel })}</span>
+          </div>
+        ) : null}
         <div className="chat-header-actions">
           <div
             className={`chat-history-wrap${showConvList ? ' open' : ''}`}

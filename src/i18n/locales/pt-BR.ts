@@ -236,6 +236,7 @@ export const ptBR: Dict = {
   'chat.newConversation': 'Nova conversa',
   'chat.newConversationsTitle': 'Nova conversa',
   'chat.conversationsHeading': 'Conversas',
+  'chat.activeAgent': 'Agente em execução: {agent}',
   'chat.new': 'Nova',
   'chat.emptyConversations': 'Ainda não há conversas.',
   'chat.deleteConversation': 'Excluir conversa',

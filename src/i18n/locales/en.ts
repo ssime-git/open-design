@@ -236,6 +236,7 @@ export const en: Dict = {
   'chat.newConversation': 'New conversation',
   'chat.newConversationsTitle': 'New conversation',
   'chat.conversationsHeading': 'Conversations',
+  'chat.activeAgent': 'Agent working: {agent}',
   'chat.new': 'New',
   'chat.emptyConversations': 'No conversations yet.',
   'chat.deleteConversation': 'Delete conversation',

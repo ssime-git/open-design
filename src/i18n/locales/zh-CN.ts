@@ -233,6 +233,7 @@ export const zhCN: Dict = {
   'chat.newConversation': '新建对话',
   'chat.newConversationsTitle': '新建对话',
   'chat.conversationsHeading': '对话',
+  'chat.activeAgent': '正在执行的代理：{agent}',
   'chat.new': '新建',
   'chat.emptyConversations': '还没有对话。',
   'chat.deleteConversation': '删除对话',

@@ -103,6 +103,7 @@ export function ProjectView({
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [streaming, setStreaming] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [activeRunAgentLabel, setActiveRunAgentLabel] = useState<string | null>(null);
   const [artifact, setArtifact] = useState<Artifact | null>(null);
   const [filesRefresh, setFilesRefresh] = useState(0);
   const [projectFiles, setProjectFiles] = useState<ProjectFile[]>([]);
@@ -191,6 +192,7 @@ export function ProjectView({
   useEffect(() => {
     setStreaming(false);
     setActiveRunId(null);
+    setActiveRunAgentLabel(null);
     abortRef.current?.abort();
     abortRef.current = null;
   }, [project.id, activeConversationId]);
@@ -497,6 +499,7 @@ export function ProjectView({
       abortRef.current = controller;
       setActiveRunId(run.runId);
       setStreaming(run.status === 'running');
+      setActiveRunAgentLabel(run.status === 'running' ? assistantName ?? run.agentId : null);
       setError(null);
 
       const finalizeAssistant = (patch?: Partial<ChatMessage>) => {
@@ -522,6 +525,7 @@ export function ProjectView({
           finalizeAssistant({ endedAt: run.endedAt ?? Date.now() });
           setStreaming(false);
           setActiveRunId(null);
+          setActiveRunAgentLabel(null);
           abortRef.current = null;
           setArtifact((prev) => {
             if (!prev || !prev.html) return prev;
@@ -547,6 +551,7 @@ export function ProjectView({
           finalizeAssistant({ endedAt: Date.now() });
           setStreaming(false);
           setActiveRunId(null);
+          setActiveRunAgentLabel(null);
           abortRef.current = null;
           void refreshProjectFiles();
         },
@@ -655,6 +660,7 @@ export function ProjectView({
         if (!config.agentId) {
           setError('Pick a local agent first (top bar).');
           setStreaming(false);
+          setActiveRunAgentLabel(null);
           setMessages((curr) => {
             const next = curr.map((m) =>
               m.id === assistantId ? { ...m, endedAt: Date.now() } : m,
@@ -685,6 +691,7 @@ export function ProjectView({
         if (!run) {
           setError('failed to start run');
           setStreaming(false);
+          setActiveRunAgentLabel(null);
           setMessages((curr) => {
             const next = curr.map((m) =>
               m.id === assistantId ? { ...m, endedAt: Date.now() } : m,
@@ -888,6 +895,7 @@ export function ProjectView({
     abortRef.current = null;
     setStreaming(false);
     setActiveRunId(null);
+    setActiveRunAgentLabel(null);
     setMessages((curr) => {
       const next = curr.map((m) =>
         m.role === 'assistant' && m.endedAt === undefined
@@ -1050,6 +1058,7 @@ export function ProjectView({
           messages={messages}
           streaming={streaming}
           error={error}
+          activeAgentLabel={activeRunAgentLabel}
           projectId={project.id}
           projectFiles={projectFiles}
           projectFileNames={projectFileNames}

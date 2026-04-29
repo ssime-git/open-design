@@ -250,6 +250,7 @@ export interface Dict {
   'chat.newConversation': string;
   'chat.newConversationsTitle': string;
   'chat.conversationsHeading': string;
+  'chat.activeAgent': string;
   'chat.new': string;
   'chat.emptyConversations': string;
   'chat.deleteConversation': string;
