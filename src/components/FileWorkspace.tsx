@@ -19,6 +19,7 @@ interface Props {
   onRefreshFiles: () => Promise<void> | void;
   isDeck: boolean;
   onExportAsPptx?: ((fileName: string) => void) | undefined;
+  onSendAnnotationFeedback?: ((prompt: string, fileName: string) => void) | undefined;
   streaming?: boolean;
   openRequest?: { name: string; nonce: number } | null;
   // Persisted set of open tabs + active tab. Owned by ProjectView so the
@@ -43,6 +44,7 @@ export function FileWorkspace({
   onRefreshFiles,
   isDeck,
   onExportAsPptx,
+  onSendAnnotationFeedback,
   streaming,
   openRequest,
   tabsState,
@@ -390,6 +392,7 @@ export function FileWorkspace({
             file={activeFile}
             isDeck={isDeck}
             onExportAsPptx={onExportAsPptx}
+            onSendFeedback={onSendAnnotationFeedback}
             streaming={streaming}
           />
         ) : (

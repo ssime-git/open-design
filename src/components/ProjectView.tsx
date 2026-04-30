@@ -1,4 +1,13 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type PointerEvent as ReactPointerEvent,
+} from 'react';
 import { createHtmlArtifactManifest } from '../artifacts/manifest';
 import { createArtifactParser } from '../artifacts/parser';
 import { useT } from '../i18n';
@@ -20,6 +29,11 @@ import { navigate } from '../router';
 import { createClientId } from '../runtime/id';
 import { latestActivityFromEvents } from '../runtime/activity';
 import type { LiveActivity } from '../runtime/activity';
+import {
+  clampChatPaneWidth,
+  DEFAULT_CHAT_PANE_WIDTH,
+  MIN_CHAT_PANE_WIDTH,
+} from '../runtime/split-pane';
 import { agentDisplayName } from '../utils/agentLabels';
 import type { TodoItem } from '../runtime/todos';
 import {
@@ -54,6 +68,8 @@ import { AvatarMenu } from './AvatarMenu';
 import { ChatPane } from './ChatPane';
 import { FileWorkspace } from './FileWorkspace';
 import { Icon } from './Icon';
+
+const CHAT_PANE_WIDTH_STORAGE_KEY = 'od.project.chatPaneWidth';
 
 interface Props {
   project: Project;
@@ -107,6 +123,8 @@ export function ProjectView({
   const [error, setError] = useState<string | null>(null);
   const [activeRunAgentLabel, setActiveRunAgentLabel] = useState<string | null>(null);
   const [liveActivity, setLiveActivity] = useState<LiveActivity | null>(null);
+  const [chatPaneWidth, setChatPaneWidth] = useState(DEFAULT_CHAT_PANE_WIDTH);
+  const [resizingSplit, setResizingSplit] = useState(false);
   const [artifact, setArtifact] = useState<Artifact | null>(null);
   const [filesRefresh, setFilesRefresh] = useState(0);
   const [projectFiles, setProjectFiles] = useState<ProjectFile[]>([]);
@@ -123,6 +141,7 @@ export function ProjectView({
   // tab still focuses it.
   const [openRequest, setOpenRequest] = useState<{ name: string; nonce: number } | null>(null);
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
+  const splitRef = useRef<HTMLDivElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const messagesRef = useRef<ChatMessage[]>([]);
   const skillCache = useRef<Map<string, string>>(new Map());
@@ -139,6 +158,101 @@ export function ProjectView({
   // the agent's Write actually completes, without the previous synthetic
   // "live" tab that was causing flicker against manual opens.
   const pendingWritesRef = useRef<Map<string, string>>(new Map());
+
+  useEffect(() => {
+    try {
+      const raw = window.localStorage.getItem(CHAT_PANE_WIDTH_STORAGE_KEY);
+      const saved = raw ? Number(raw) : NaN;
+      if (Number.isFinite(saved)) {
+        setChatPaneWidth((current) =>
+          clampChatPaneWidth(saved, splitRef.current?.clientWidth ?? current),
+        );
+      }
+    } catch {
+      // localStorage can be unavailable in privacy-restricted contexts.
+    }
+  }, []);
+
+  useEffect(() => {
+    const el = splitRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(([entry]) => {
+      const width = entry?.contentRect.width ?? el.clientWidth;
+      setChatPaneWidth((current) => clampChatPaneWidth(current, width));
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
+  const persistChatPaneWidth = useCallback((width: number) => {
+    try {
+      window.localStorage.setItem(CHAT_PANE_WIDTH_STORAGE_KEY, String(width));
+    } catch {
+      // Best effort preference persistence.
+    }
+  }, []);
+
+  const setClampedChatPaneWidth = useCallback(
+    (width: number, persist = false) => {
+      setChatPaneWidth(() => {
+        const next = clampChatPaneWidth(width, splitRef.current?.clientWidth ?? 0);
+        if (persist) persistChatPaneWidth(next);
+        return next;
+      });
+    },
+    [persistChatPaneWidth],
+  );
+
+  const handleSplitPointerDown = useCallback(
+    (event: ReactPointerEvent<HTMLButtonElement>) => {
+      if (event.button !== 0) return;
+      const split = splitRef.current;
+      if (!split) return;
+      event.currentTarget.setPointerCapture(event.pointerId);
+      setResizingSplit(true);
+
+      const move = (moveEvent: PointerEvent) => {
+        const rect = split.getBoundingClientRect();
+        setClampedChatPaneWidth(moveEvent.clientX - rect.left);
+      };
+      const stop = (upEvent: PointerEvent) => {
+        move(upEvent);
+        setResizingSplit(false);
+        window.removeEventListener('pointermove', move);
+        window.removeEventListener('pointerup', stop);
+        window.removeEventListener('pointercancel', stop);
+        const rect = split.getBoundingClientRect();
+        persistChatPaneWidth(
+          clampChatPaneWidth(upEvent.clientX - rect.left, split.clientWidth),
+        );
+      };
+
+      window.addEventListener('pointermove', move);
+      window.addEventListener('pointerup', stop);
+      window.addEventListener('pointercancel', stop);
+    },
+    [persistChatPaneWidth, setClampedChatPaneWidth],
+  );
+
+  const handleSplitKeyDown = useCallback(
+    (event: ReactKeyboardEvent<HTMLButtonElement>) => {
+      const step = event.shiftKey ? 80 : 24;
+      if (event.key === 'ArrowLeft') {
+        event.preventDefault();
+        setClampedChatPaneWidth(chatPaneWidth - step, true);
+      } else if (event.key === 'ArrowRight') {
+        event.preventDefault();
+        setClampedChatPaneWidth(chatPaneWidth + step, true);
+      } else if (event.key === 'Home') {
+        event.preventDefault();
+        setClampedChatPaneWidth(MIN_CHAT_PANE_WIDTH, true);
+      } else if (event.key === 'End') {
+        event.preventDefault();
+        setClampedChatPaneWidth(splitRef.current?.clientWidth ?? chatPaneWidth, true);
+      }
+    },
+    [chatPaneWidth, setClampedChatPaneWidth],
+  );
 
   // Load conversations on project switch. If none exist (older projects
   // pre-conversations, or a freshly created one whose default seed got
@@ -901,6 +1015,20 @@ export function ProjectView({
     [streaming, handleSend],
   );
 
+  const handleSendAnnotationFeedback = useCallback(
+    (prompt: string, fileName: string) => {
+      if (streaming) return;
+      void handleSend(prompt, [
+        {
+          path: fileName,
+          name: fileName,
+          kind: 'file',
+        },
+      ]);
+    },
+    [streaming, handleSend],
+  );
+
   const handleStop = useCallback(() => {
     if (activeRunId) {
       void stopDaemonRun(activeRunId);
@@ -1015,6 +1143,10 @@ export function ProjectView({
     if (project.pendingPrompt) onClearPendingPrompt();
   }, [project.pendingPrompt, onClearPendingPrompt]);
 
+  const splitStyle = {
+    '--chat-pane-width': `${chatPaneWidth}px`,
+  } as CSSProperties;
+
   return (
     <div className="app">
       <div className="topbar">
@@ -1064,7 +1196,11 @@ export function ProjectView({
           />
         </div>
       </div>
-      <div className="split">
+      <div
+        className={`split${resizingSplit ? ' resizing' : ''}`}
+        ref={splitRef}
+        style={splitStyle}
+      >
         <ChatPane
           // The conversation id is part of the key so switching conversations
           // resets internal scroll/draft state inside ChatPane and ChatComposer.
@@ -1095,6 +1231,18 @@ export function ProjectView({
           onRenameConversation={handleRenameConversation}
           onOpenSettings={onOpenSettings}
         />
+        <button
+          type="button"
+          className="split-resizer"
+          aria-label="Resize chat and preview panes"
+          aria-orientation="vertical"
+          aria-valuemin={MIN_CHAT_PANE_WIDTH}
+          aria-valuenow={chatPaneWidth}
+          role="separator"
+          title="Drag to resize chat and preview panes"
+          onPointerDown={handleSplitPointerDown}
+          onKeyDown={handleSplitKeyDown}
+        />
         <FileWorkspace
           projectId={project.id}
           files={projectFiles}
@@ -1103,6 +1251,7 @@ export function ProjectView({
           }}
           isDeck={isDeck}
           onExportAsPptx={handleExportAsPptx}
+          onSendAnnotationFeedback={handleSendAnnotationFeedback}
           streaming={streaming}
           openRequest={openRequest}
           tabsState={openTabsState}

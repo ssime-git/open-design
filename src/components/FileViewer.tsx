@@ -1,4 +1,9 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { artifactRendererRegistry } from '../artifacts/renderer-registry';
 import { useT } from '../i18n';
 import type { Dict } from '../i18n/types';
@@ -7,8 +12,17 @@ import {
   fetchProjectFileText,
   projectFileUrl,
   projectRawUrl,
+  writeProjectTextFile,
 } from '../providers/registry';
 import type { ProjectFilePreview } from '../providers/registry';
+import {
+  annotationFileNameFor,
+  formatAnnotationsForAgent,
+  parseAnnotationDocument,
+  serializeAnnotationDocument,
+  type AnnotationElementTarget,
+  type PreviewAnnotation,
+} from '../runtime/annotations';
 import { exportAsHtml, exportAsPdf, exportAsZip } from '../runtime/exports';
 import { buildSrcdoc } from '../runtime/srcdoc';
 import { saveTemplate } from '../state/projects';
@@ -23,6 +37,7 @@ interface Props {
   liveHtml?: string;
   isDeck?: boolean;
   onExportAsPptx?: ((fileName: string) => void) | undefined;
+  onSendFeedback?: ((prompt: string, fileName: string) => void) | undefined;
   streaming?: boolean;
 }
 
@@ -32,6 +47,7 @@ export function FileViewer({
   liveHtml,
   isDeck,
   onExportAsPptx,
+  onSendFeedback,
   streaming,
 }: Props) {
   const rendererMatch = artifactRendererRegistry.resolve({
@@ -47,6 +63,7 @@ export function FileViewer({
         liveHtml={liveHtml}
         isDeck={rendererMatch.renderer.id === 'deck-html'}
         onExportAsPptx={onExportAsPptx}
+        onSendFeedback={onSendFeedback}
         streaming={Boolean(streaming)}
       />
     );
@@ -192,6 +209,7 @@ function HtmlViewer({
   liveHtml,
   isDeck,
   onExportAsPptx,
+  onSendFeedback,
   streaming,
 }: {
   projectId: string;
@@ -199,6 +217,7 @@ function HtmlViewer({
   liveHtml?: string;
   isDeck: boolean;
   onExportAsPptx?: ((fileName: string) => void) | undefined;
+  onSendFeedback?: ((prompt: string, fileName: string) => void) | undefined;
   streaming: boolean;
 }) {
   const t = useT();
@@ -213,6 +232,9 @@ function HtmlViewer({
   const [templateNote, setTemplateNote] = useState<string | null>(null);
   const [inTabPresent, setInTabPresent] = useState(false);
   const [reloadKey, setReloadKey] = useState(0);
+  const [commentMode, setCommentMode] = useState(false);
+  const [annotations, setAnnotations] = useState<PreviewAnnotation[]>([]);
+  const [annotationsLoaded, setAnnotationsLoaded] = useState(false);
   // Slide deck nav state: the iframe posts the active index + total count
   // back to the host every time a slide settles. Host renders prev/next
   // controls in the toolbar and reflects the count beside them.
@@ -220,6 +242,8 @@ function HtmlViewer({
   const previewBodyRef = useRef<HTMLDivElement | null>(null);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const shareRef = useRef<HTMLDivElement | null>(null);
+  const annotationsRef = useRef<PreviewAnnotation[]>([]);
+  const annotationFileName = useMemo(() => annotationFileNameFor(file.name), [file.name]);
 
   useEffect(() => {
     if (liveHtml !== undefined) {
@@ -235,6 +259,25 @@ function HtmlViewer({
       cancelled = true;
     };
   }, [projectId, file.name, file.mtime, liveHtml, reloadKey]);
+
+  useEffect(() => {
+    let cancelled = false;
+    setAnnotationsLoaded(false);
+    void fetchProjectFileText(projectId, annotationFileName).then((text) => {
+      if (cancelled) return;
+      const parsed = parseAnnotationDocument(text);
+      annotationsRef.current = parsed;
+      setAnnotations(parsed);
+      setAnnotationsLoaded(true);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [projectId, annotationFileName]);
+
+  useEffect(() => {
+    annotationsRef.current = annotations;
+  }, [annotations]);
 
   // Detect deck-shaped HTML even when the project's skill didn't declare
   // `mode: deck`. Freeform projects often produce a deck because the user
@@ -275,6 +318,12 @@ function HtmlViewer({
     const win = iframeRef.current?.contentWindow;
     if (!win) return;
     win.postMessage({ type: 'od:slide', action }, '*');
+  }
+
+  function postAnnotationMode(active = commentMode) {
+    const win = iframeRef.current?.contentWindow;
+    if (!win) return;
+    win.postMessage({ type: 'od:annotation-mode', active }, '*');
   }
 
   // Keyboard nav on the host, so the user can press ←/→ even when focus
@@ -417,6 +466,74 @@ function HtmlViewer({
     setZoom((z) => Math.max(25, Math.min(200, z + delta)));
   }
 
+  async function persistAnnotations(next: PreviewAnnotation[]) {
+    annotationsRef.current = next;
+    setAnnotations(next);
+    await writeProjectTextFile(
+      projectId,
+      annotationFileName,
+      serializeAnnotationDocument(next),
+    );
+  }
+
+  useEffect(() => {
+    postAnnotationMode(commentMode && mode === 'preview');
+  }, [commentMode, mode, srcDoc]);
+
+  useEffect(() => {
+    function onMessage(ev: MessageEvent) {
+      if (ev.source !== iframeRef.current?.contentWindow) return;
+      const data = ev.data as
+        | {
+            type?: string;
+            xPct?: unknown;
+            yPct?: unknown;
+            element?: unknown;
+          }
+        | null;
+      if (!data || data.type !== 'od:annotation-click') return;
+      if (!commentMode || mode !== 'preview' || !annotationsLoaded) return;
+      const comment = window.prompt(t('fileViewer.annotationPrompt'), '');
+      setCommentMode(false);
+      postAnnotationMode(false);
+      if (!comment?.trim()) return;
+      const nextAnnotation: PreviewAnnotation = {
+        id: `ann-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+        fileName: file.name,
+        slideIndex: effectiveDeck ? slideState?.active ?? null : null,
+        xPct: roundOne(data.xPct),
+        yPct: roundOne(data.yPct),
+        comment: comment.trim(),
+        createdAt: Date.now(),
+        element: normalizeAnnotationElement(data.element),
+      };
+      void persistAnnotations([...annotationsRef.current, nextAnnotation]);
+    }
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, [
+    annotationsLoaded,
+    annotationFileName,
+    commentMode,
+    effectiveDeck,
+    file.name,
+    mode,
+    projectId,
+    slideState?.active,
+    t,
+  ]);
+
+  async function clearAnnotations() {
+    if (annotations.length === 0) return;
+    if (!window.confirm(t('fileViewer.annotationClearConfirm'))) return;
+    await persistAnnotations([]);
+  }
+
+  function sendFeedbackToAgent() {
+    if (annotations.length === 0 || !onSendFeedback) return;
+    onSendFeedback(formatAnnotationsForAgent(file.name, annotations), file.name);
+  }
+
   const showPresent = effectiveDeck && source !== null;
   const canShare = source !== null;
   const exportTitle = file.name.replace(/\.html?$/i, '') || file.name;
@@ -505,13 +622,41 @@ function HtmlViewer({
           <button
             className="viewer-action"
             type="button"
-            disabled
-            data-coming-soon="true"
+            aria-pressed={commentMode}
             title={t('fileViewer.comment')}
+            onClick={() => {
+              setMode('preview');
+              setCommentMode((v) => !v);
+            }}
           >
             <Icon name="comment" size={13} />
             <span>{t('fileViewer.comment')}</span>
           </button>
+          {annotations.length > 0 ? (
+            <>
+              <button
+                className="viewer-action"
+                type="button"
+                disabled={!onSendFeedback || streaming}
+                title={t('fileViewer.annotationSend')}
+                onClick={sendFeedbackToAgent}
+              >
+                <Icon name="send" size={13} />
+                <span>{t('fileViewer.annotationSend')}</span>
+              </button>
+              <button
+                className="viewer-action"
+                type="button"
+                title={t('fileViewer.annotationClear')}
+                onClick={() => {
+                  void clearAnnotations();
+                }}
+              >
+                <Icon name="close" size={13} />
+                <span>{t('fileViewer.annotationClear')}</span>
+              </button>
+            </>
+          ) : null}
           <button
             className="viewer-action"
             type="button"
@@ -695,6 +840,7 @@ function HtmlViewer({
           <div className="viewer-empty">{t('fileViewer.loading')}</div>
         ) : mode === 'preview' ? (
           <div
+            className="annotation-stage"
             style={{
               width: `${100 / previewScale}%`,
               height: `${100 / previewScale}%`,
@@ -707,7 +853,41 @@ function HtmlViewer({
               title={file.name}
               sandbox="allow-scripts"
               srcDoc={srcDoc}
+              onLoad={() => postAnnotationMode(commentMode && mode === 'preview')}
             />
+            <div
+              className={`annotation-overlay${commentMode ? ' active' : ''}`}
+            >
+              {annotations.map((annotation, index) => (
+                <button
+                  key={annotation.id}
+                  type="button"
+                  className="annotation-pin"
+                  style={{
+                    left: `${annotation.xPct}%`,
+                    top: `${annotation.yPct}%`,
+                  }}
+                  title={annotation.comment}
+                  onPointerDown={(event) => event.stopPropagation()}
+                  onClick={() => {
+                    const next = window.prompt(
+                      t('fileViewer.annotationPrompt'),
+                      annotation.comment,
+                    );
+                    if (next == null) return;
+                    const trimmed = next.trim();
+                    const updated = trimmed
+                      ? annotations.map((item) =>
+                          item.id === annotation.id ? { ...item, comment: trimmed } : item,
+                        )
+                      : annotations.filter((item) => item.id !== annotation.id);
+                    void persistAnnotations(updated);
+                  }}
+                >
+                  {index + 1}
+                </button>
+              ))}
+            </div>
           </div>
         ) : (
           <pre className="viewer-source">{source}</pre>
@@ -736,6 +916,32 @@ function HtmlViewer({
 function baseDirFor(fileName: string): string {
   const idx = fileName.lastIndexOf('/');
   return idx >= 0 ? fileName.slice(0, idx + 1) : '';
+}
+
+function roundOne(value: unknown): number {
+  const numeric = typeof value === 'number' && Number.isFinite(value) ? value : 0;
+  return Math.round(Math.max(0, Math.min(100, numeric)) * 10) / 10;
+}
+
+function normalizeAnnotationElement(value: unknown): AnnotationElementTarget | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const record = value as Record<string, unknown>;
+  const tagName = typeof record.tagName === 'string' ? record.tagName.trim() : '';
+  if (!tagName) return undefined;
+  const target: AnnotationElementTarget = { tagName };
+  if (typeof record.selector === 'string' && record.selector.trim()) {
+    target.selector = record.selector.trim().slice(0, 260);
+  }
+  if (typeof record.text === 'string' && record.text.trim()) {
+    target.text = record.text.trim().replace(/\s+/g, ' ').slice(0, 180);
+  }
+  if (typeof record.id === 'string' && record.id.trim()) {
+    target.id = record.id.trim().slice(0, 120);
+  }
+  if (typeof record.className === 'string' && record.className.trim()) {
+    target.className = record.className.trim().replace(/\s+/g, ' ').slice(0, 180);
+  }
+  return target;
 }
 
 function ImageViewer({

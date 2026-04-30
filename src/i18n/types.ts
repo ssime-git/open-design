@@ -392,6 +392,10 @@ export interface Dict {
   'fileViewer.source': string;
   'fileViewer.tweaks': string;
   'fileViewer.comment': string;
+  'fileViewer.annotationPrompt': string;
+  'fileViewer.annotationSend': string;
+  'fileViewer.annotationClear': string;
+  'fileViewer.annotationClearConfirm': string;
   'fileViewer.edit': string;
   'fileViewer.draw': string;
   'fileViewer.zoomOut': string;

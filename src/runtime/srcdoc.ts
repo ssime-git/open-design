@@ -32,8 +32,9 @@ export function buildSrcdoc(
 </html>`;
   const withBase = options.baseHref ? injectBaseHref(wrapped, options.baseHref) : wrapped;
   const withShim = injectSandboxShim(withBase);
-  if (!options.deck) return withShim;
-  return injectDeckBridge(withShim);
+  const withAnnotations = injectAnnotationBridge(withShim);
+  if (!options.deck) return withAnnotations;
+  return injectDeckBridge(withAnnotations);
 }
 
 function injectBaseHref(doc: string, baseHref: string): string {
@@ -94,6 +95,87 @@ function injectSandboxShim(doc: string): string {
   if (/<body[^>]*>/i.test(doc))
     return doc.replace(/<body[^>]*>/i, (m) => `${m}${shim}`);
   return shim + doc;
+}
+
+function injectAnnotationBridge(doc: string): string {
+  const script = `<script>(function(){
+  var annotationMode = false;
+  function cssPath(el){
+    if (!el || !el.tagName || el === document.documentElement) return '';
+    var parts = [];
+    var cur = el;
+    while (cur && cur.nodeType === 1 && cur !== document.documentElement && parts.length < 5) {
+      var tag = cur.tagName.toLowerCase();
+      if (cur.id) {
+        parts.unshift(tag + '#' + cur.id.replace(/[^A-Za-z0-9_-]/g, '\\\\$&'));
+        break;
+      }
+      var cls = '';
+      try {
+        var classes = Array.prototype.slice.call(cur.classList || []).filter(Boolean).slice(0, 2);
+        if (classes.length) cls = '.' + classes.map(function(c){ return c.replace(/[^A-Za-z0-9_-]/g, '\\\\$&'); }).join('.');
+      } catch (_) {}
+      var same = 0;
+      var index = 0;
+      if (cur.parentElement) {
+        var children = cur.parentElement.children;
+        for (var i = 0; i < children.length; i++) {
+          if (children[i].tagName === cur.tagName) {
+            same += 1;
+            if (children[i] === cur) index = same;
+          }
+        }
+      }
+      parts.unshift(tag + cls + (same > 1 ? ':nth-of-type(' + index + ')' : ''));
+      cur = cur.parentElement;
+    }
+    return parts.join(' > ');
+  }
+  function textFor(el){
+    try {
+      return (el && el.innerText ? el.innerText : el && el.textContent ? el.textContent : '')
+        .replace(/\\s+/g, ' ')
+        .trim()
+        .slice(0, 180);
+    } catch (_) {
+      return '';
+    }
+  }
+  window.addEventListener('message', function(ev){
+    var data = ev && ev.data;
+    if (!data || data.type !== 'od:annotation-mode') return;
+    annotationMode = !!data.active;
+    document.documentElement.toggleAttribute('data-od-annotation-mode', annotationMode);
+    document.documentElement.style.cursor = annotationMode ? 'crosshair' : '';
+    if (document.body) document.body.style.cursor = annotationMode ? 'crosshair' : '';
+  });
+  document.addEventListener('click', function(ev){
+    if (!annotationMode) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    var target = ev.target && ev.target.nodeType === 1 ? ev.target : null;
+    var w = Math.max(1, window.innerWidth || document.documentElement.clientWidth || 1);
+    var h = Math.max(1, window.innerHeight || document.documentElement.clientHeight || 1);
+    try {
+      window.parent.postMessage({
+        type: 'od:annotation-click',
+        xPct: Math.max(0, Math.min(100, ev.clientX / w * 100)),
+        yPct: Math.max(0, Math.min(100, ev.clientY / h * 100)),
+        element: target ? {
+          tagName: target.tagName || '',
+          selector: cssPath(target),
+          text: textFor(target),
+          id: target.id || '',
+          className: typeof target.className === 'string' ? target.className : ''
+        } : null
+      }, '*');
+    } catch (_) {}
+  }, true);
+})();</script>`;
+  if (/<\/body>/i.test(doc)) {
+    return doc.replace(/<\/body>/i, () => `${script}</body>`);
+  }
+  return doc + script;
 }
 
 // The deck bridge supports three deck conventions found across our skills
@@ -289,6 +371,6 @@ function injectDeckBridge(doc: string): string {
   observeSlides();
 })();</script>`;
   if (/<\/body>/i.test(doc))
-    return doc.replace(/<\/body>/i, `${script}</body>`);
+    return doc.replace(/<\/body>/i, () => `${script}</body>`);
   return doc + script;
 }

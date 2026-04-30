@@ -64,7 +64,7 @@ export function latestActivityFromEvents(events: AgentEvent[]): LiveActivity | n
     }
     if (ev.kind === 'status') {
       // "streaming" is too generic; prefer the previous concrete event.
-      if (ev.label === 'streaming') continue;
+      if (ev.label === 'streaming' || ev.label === 'working') continue;
       return {
         kind: 'status',
         label: humanizeStatusLabel(ev.label),
