@@ -56,6 +56,19 @@ The **Skill** dropdown groups by mode (Prototype / Deck / Template / Design syst
 
 Pair a skill with a design system and a single prompt produces a layout-appropriate prototype or deck in the chosen visual language.
 
+## One-command production launcher
+
+```bash
+make run      # build + launch the production stack in the background
+make status   # show whether it is running
+make restart  # restart the production stack
+make logs     # tail the runtime log
+make stop     # stop the production stack
+```
+
+This wraps the production web export plus daemon runtime and serves the app at
+`http://localhost:7456`.
+
 ## Other scripts
 
 ```bash
