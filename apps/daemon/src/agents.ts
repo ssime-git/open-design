@@ -372,22 +372,16 @@ export const AGENT_DEFS = [
       { id: 'openai/gpt-5', label: 'openai/gpt-5' },
       { id: 'google/gemini-2.5-pro', label: 'google/gemini-2.5-pro' },
     ],
-    // Prompt delivered via stdin (`opencode run -`) to avoid Windows
-    // `spawn ENAMETOOLONG` while preserving OpenCode's structured stream.
-    buildArgs: (_prompt, _imagePaths, _extra, options = {}) => {
-      const args = [
-        'run',
-        '--format',
-        'json',
-        '--dangerously-skip-permissions',
-      ];
+    // OpenCode expects the prompt as a positional argument. Passing `-`
+    // and piping stdin makes it print help and exit 1 on v1.3.7.
+    buildArgs: (prompt, _imagePaths, _extra, options = {}) => {
+      const args = ['run', '--format', 'json'];
       if (options.model && options.model !== 'default') {
         args.push('--model', options.model);
       }
-      args.push('-');
+      args.push(prompt);
       return args;
     },
-    promptViaStdin: true,
     streamFormat: 'json-event-stream',
     eventParser: 'opencode',
   },

@@ -36,6 +36,7 @@ const devin = AGENT_DEFS.find((agent) => agent.id === 'devin');
 const pi = AGENT_DEFS.find((agent) => agent.id === 'pi');
 const deepseek = AGENT_DEFS.find((agent) => agent.id === 'deepseek');
 const gemini = AGENT_DEFS.find((agent) => agent.id === 'gemini');
+const opencode = AGENT_DEFS.find((agent) => agent.id === 'opencode');
 const qoder = AGENT_DEFS.find((agent) => agent.id === 'qoder');
 const originalDisablePlugins = process.env.OD_CODEX_DISABLE_PLUGINS;
 const originalPath = process.env.PATH;
@@ -256,6 +257,24 @@ test('codex args pass valid extraAllowedDirs with repeatable --add-dir flags', (
     args.filter((arg, index) => arg === '--add-dir' || args[index - 1] === '--add-dir'),
     ['--add-dir', '/repo/skills', '--add-dir', '/tmp/codex/generated_images'],
   );
+});
+
+test('opencode args pass the prompt positionally without stdin mode or removed permission flags', () => {
+  const args = opencode.buildArgs(
+    'Continue the implementation.',
+    [],
+    [],
+    {},
+  );
+
+  assert.deepEqual(args, [
+    'run',
+    '--format',
+    'json',
+    'Continue the implementation.',
+  ]);
+  assert.equal(args.includes('--dangerously-skip-permissions'), false);
+  assert.equal(opencode.promptViaStdin, undefined);
 });
 
 test('live artifact MCP discovery is limited to mature ACP agents', () => {
