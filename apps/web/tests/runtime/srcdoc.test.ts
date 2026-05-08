@@ -79,7 +79,7 @@ describe('buildSrcdoc', () => {
     expect(srcdoc).toContain("type: 'od:slide-state'");
 
     for (const script of srcdoc.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/gi)) {
-      expect(() => new Function(script[1])).not.toThrow();
+      expect(() => new Function(script[1] ?? '')).not.toThrow();
     }
   });
 

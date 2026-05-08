@@ -46,7 +46,7 @@ describe('createProject', () => {
       conversationId: 'conversation-1',
     });
 
-    const [, init] = fetchMock.mock.calls[0]!;
+    const [, init] = fetchMock.mock.calls[0] as unknown as Parameters<typeof fetch>;
     const body = JSON.parse(String((init as RequestInit).body)) as {
       id: string;
       name: string;
