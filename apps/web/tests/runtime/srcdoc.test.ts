@@ -66,6 +66,23 @@ describe('buildSrcdoc', () => {
     expect(srcdoc).toContain('data-od-selection-bridge-style');
   });
 
+  it('keeps the deck and comment bridges valid when both are enabled', () => {
+    const srcdoc = buildSrcdoc(deckHtml, {
+      deck: true,
+      commentBridge: true,
+      initialSlideIndex: 1,
+    });
+
+    expect(srcdoc).toContain('data-od-selection-bridge');
+    expect(srcdoc).toContain('var initialSlideIndex = 1;');
+    expect(srcdoc).toContain("type: 'od:comment-target'");
+    expect(srcdoc).toContain("type: 'od:slide-state'");
+
+    for (const script of srcdoc.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/gi)) {
+      expect(() => new Function(script[1])).not.toThrow();
+    }
+  });
+
   it('injects the selection bridge for inspect mode and exposes override hooks', () => {
     const srcdoc = buildSrcdoc('<main data-od-id="hero">Hero</main>', {
       inspectBridge: true,
