@@ -2,6 +2,7 @@ import { Fragment, useEffect, useRef, useState } from 'react';
 import { useT } from '../i18n';
 import type { Dict } from '../i18n/types';
 import { projectRawUrl } from '../providers/registry';
+import { latestActivityFromEvents } from '../runtime/activity';
 import type { TodoItem } from '../runtime/todos';
 import type { AppConfig, ChatAttachment, ChatCommentAttachment, ChatMessage, Conversation, PreviewComment, ProjectFile, ProjectMetadata } from '../types';
 import { dayKey, dayLabel, exactDateTime, messageTime, relativeTimeLong } from '../utils/chatTime';
@@ -142,6 +143,11 @@ export function ChatPane({
   const [showConvList, setShowConvList] = useState(false);
   const [scrolledFromBottom, setScrolledFromBottom] = useState(false);
   const lastAssistantId = [...messages].reverse().find((m) => m.role === 'assistant')?.id;
+  const activeAssistantMessage = [...messages]
+    .reverse()
+    .find((m) => m.role === 'assistant' && isActiveRunStatus(m.runStatus));
+  const liveActivity = latestActivityFromEvents(activeAssistantMessage?.events ?? []);
+  const activeAgentLabel = activeAssistantMessage?.agentName ?? activeAssistantMessage?.agentId ?? null;
   const hasActiveRunMessage = messages.some(
     (m) => m.role === 'assistant' && isActiveRunStatus(m.runStatus),
   );
@@ -313,6 +319,25 @@ export function ChatPane({
             {t('chat.tabComments')}
           </button>
         </div>
+        {activeAgentLabel ? (
+          <div className="chat-active-run" aria-live="polite">
+            <span className="dot" data-active="true" />
+            <span className="chat-active-run-agent">Agent working: {activeAgentLabel}</span>
+            {liveActivity ? (
+              <span className="chat-active-run-activity">
+                <span aria-hidden>·</span>
+                <span>{liveActivity.label}</span>
+                {liveActivity.target ? <code>{liveActivity.target}</code> : null}
+                {liveActivity.isError ? <span className="chat-active-run-error">!</span> : null}
+              </span>
+            ) : (
+              <span className="chat-active-run-activity">
+                <span aria-hidden>·</span>
+                <span>Running...</span>
+              </span>
+            )}
+          </div>
+        ) : null}
         <div className="chat-header-actions">
           <div
             className={`chat-history-wrap${showConvList ? ' open' : ''}`}
