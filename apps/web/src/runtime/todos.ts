@@ -8,9 +8,28 @@ export interface TodoItem {
   activeForm?: string;
 }
 
+export function isTodoWriteToolName(name: string | undefined): boolean {
+  return typeof name === 'string' && name.toLowerCase() === 'todowrite';
+}
+
+function normalizeTodoInput(input: unknown): { todos?: unknown } | null {
+  if (!input) return null;
+  if (typeof input === 'string') {
+    try {
+      const parsed = JSON.parse(input);
+      return parsed && typeof parsed === 'object'
+        ? (parsed as { todos?: unknown })
+        : null;
+    } catch {
+      return null;
+    }
+  }
+  return typeof input === 'object' ? (input as { todos?: unknown }) : null;
+}
+
 export function parseTodoWriteInput(input: unknown): TodoItem[] {
-  if (!input || typeof input !== 'object') return [];
-  const obj = input as { todos?: unknown };
+  const obj = normalizeTodoInput(input);
+  if (!obj) return [];
   if (!Array.isArray(obj.todos)) return [];
   return obj.todos
     .map((todo): TodoItem | null => {
@@ -35,7 +54,7 @@ export function latestTodosFromEvents(events: AgentEvent[] | undefined): TodoIte
   if (!events) return [];
   for (let i = events.length - 1; i >= 0; i -= 1) {
     const event = events[i];
-    if (event?.kind !== 'tool_use' || event.name !== 'TodoWrite') continue;
+    if (event?.kind !== 'tool_use' || !isTodoWriteToolName(event.name)) continue;
     return parseTodoWriteInput(event.input);
   }
   return [];

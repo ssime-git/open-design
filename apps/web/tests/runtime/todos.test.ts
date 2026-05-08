@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  isTodoWriteToolName,
   latestTodosFromEvents,
   parseTodoWriteInput,
   unfinishedTodosFromEvents,
@@ -33,6 +34,33 @@ describe('todo event helpers', () => {
         activeForm: undefined,
       },
     ]);
+  });
+
+  it('accepts stringified TodoWrite payloads and case-insensitive tool names', () => {
+    expect(
+      parseTodoWriteInput(
+        JSON.stringify({
+          todos: [{ content: 'Ship deck', status: 'pending' }],
+        }),
+      ),
+    ).toEqual([{ content: 'Ship deck', status: 'pending', activeForm: undefined }]);
+
+    expect(
+      latestTodosFromEvents([
+        {
+          kind: 'tool_use',
+          id: 'todo-1',
+          name: 'todowrite',
+          input: JSON.stringify({
+            todos: [{ content: 'Ship deck', status: 'pending' }],
+          }),
+        },
+      ]),
+    ).toEqual([{ content: 'Ship deck', status: 'pending', activeForm: undefined }]);
+
+    expect(isTodoWriteToolName('TodoWrite')).toBe(true);
+    expect(isTodoWriteToolName('todowrite')).toBe(true);
+    expect(isTodoWriteToolName('Write')).toBe(false);
   });
 
   it('uses the latest TodoWrite event as the current todo truth', () => {
